@@ -266,6 +266,15 @@ class _InstanceTargetChild:
     parent_id: Annotated[int, cygnet.ForeignKey(42)]
 
 
+# A string target is never resolved: get_type_hints does not evaluate strings
+# nested inside Annotated metadata, so the target stays the str "_FKParent"
+# even though a class of that name exists in this module.
+@dataclasses.dataclass
+class _StringTargetChild:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int, cygnet.ForeignKey("_FKParent")]
+
+
 # Metaclass'd FK targets (#32): an Enum / ABC class is a class but not a
 # dataclass, and its metaclass is not exactly `type`.
 class _FKEnum(enum.Enum):
@@ -364,6 +373,23 @@ class TestForeignKey:
         assert f"foreign key target {rendered} is not a dataclass" in msg
         assert model not in _cache
         assert target not in _cache
+
+    def test_fk_target_string_raises_unsupported_typeerror(self):
+        # A string target must get a message saying strings are unsupported
+        # and naming the working spelling, not the misleading generic "is not
+        # a dataclass", and be rejected before any TableMeta is built for it.
+        from cygnet.meta import _cache
+
+        with pytest.raises(TypeError) as exc:
+            TableMeta(_StringTargetChild)
+        msg = str(exc.value)
+        assert "_StringTargetChild.parent_id" in msg
+        assert "'_FKParent'" in msg
+        assert "string" in msg
+        assert "from __future__ import annotations" in msg
+        assert "is not a dataclass" not in msg
+        assert _StringTargetChild not in _cache
+        assert "_FKParent" not in _cache
 
     def test_fk_target_no_pk_raises(self):
         with pytest.raises(TypeError, match="no primary key"):
