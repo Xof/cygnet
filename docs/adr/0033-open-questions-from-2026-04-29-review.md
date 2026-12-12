@@ -16,3 +16,7 @@ Not blockers; recorded so future work has the running list:
 - **OQ4.** Promote `cte._meta` / TableProxy duck-typed surface to a real `TableSourceProtocol` to remove the `# type: ignore` annotations.
 
 Full review at `docs/reviews/review-20260429-175335.md`.
+
+## Addendum (2026-12-12)
+
+The local copy of `docs/reviews/review-20260429-175335.md` has been deleted. Every finding in it was resolved in code or accepted as a documented tradeoff, and GitHub issues are now the canonical tracker. The file remains in git history: `git show fc17756^:docs/reviews/review-20260429-175335.md`.
