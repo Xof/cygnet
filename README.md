@@ -446,7 +446,11 @@ accounts = await cygnet.follow_many(db, logs, LogTable.account_id)
 ```
 
 `ForeignKey(target)` always references the target's primary key —
-composite PKs aren't supported.
+composite PKs aren't supported. The target must be the class itself: a
+string such as `ForeignKey("Account")` is rejected with a `TypeError`. For a
+forward or self reference, make the annotation lazy with `from __future__
+import annotations` (Python 3.12/3.13; 3.14 defers evaluation by default)
+and write the class name unquoted.
 
 Against real PostgreSQL the per-query round-trip dominates read cost, so
 collapsing N lookups into one is the high-leverage win — prefer
@@ -1093,7 +1097,9 @@ else:
 ```
 
 Mypy now sees `AccountTable.name` as `ColumnProxy[str]`; runtime is
-unchanged. Regenerate after schema changes.
+unchanged. Regenerate after schema changes. The output doesn't import your
+models or column types — paste it into the module that already defines or
+imports them — and classes defined inside a function aren't supported.
 
 ### PG type adapters
 
