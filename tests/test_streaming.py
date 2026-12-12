@@ -3,10 +3,12 @@
 # Verifies the stream-vs-await contract: same SQL emission, same row
 # mapping, but rows arrive one at a time via async iteration instead of
 # being materialised into a list.  Integration coverage in
-# tests/integration/test_streaming.py exercises the real PG portal-cursor
-# path through psycopg.
+# tests/integration/test_roundtrip.py and test_psycopg_adapter.py exercises
+# the real psycopg single-row-mode path.
 
 from __future__ import annotations
+
+from contextlib import aclosing
 
 import pytest
 
@@ -113,3 +115,55 @@ class TestStream:
         with pytest.raises(TypeError, match="does not implement stream"):
             async for _ in cygnet.SELECT(db).FROM(AccountTable).stream():
                 pass
+
+
+class _ClosableStreamDB(FakeDB):
+    """FakeDB whose stream() is an async generator recording its close."""
+
+    def __init__(self, rows: list[tuple[object, ...]]) -> None:
+        super().__init__(rows=rows)
+        self.stream_closed = False
+
+    async def stream(self, sql, params=None):
+        try:
+            for row in self._rows:
+                yield row
+        finally:
+            self.stream_closed = True
+
+
+class _IteratorStreamDB(FakeDB):
+    """FakeDB whose stream() returns a plain async iterator (no aclose)."""
+
+    def stream(self, sql, params=None):
+        rows = iter(self._rows)
+
+        class _It:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                try:
+                    return next(rows)
+                except StopIteration:
+                    raise StopAsyncIteration from None
+
+        return _It()
+
+
+class TestStreamEarlyExit:
+    async def test_aclosing_closes_the_adapter_stream_before_returning(self):
+        """#61: closing builder.stream() must close the adapter's generator
+        too, so its cleanup runs before the caller's next statement rather
+        than whenever the GC finalizer gets to it."""
+        db = _ClosableStreamDB(rows=[(1, "Fred", "f@x"), (2, "Wilma", "w@x")])
+        async with aclosing(cygnet.SELECT(db).FROM(AccountTable).stream()) as rows:
+            async for _ in rows:
+                break
+            assert not db.stream_closed
+        assert db.stream_closed
+
+    async def test_adapter_stream_without_aclose_is_supported(self):
+        db = _IteratorStreamDB(rows=[(1, "Fred", "f@x")])
+        out = [a async for a in cygnet.SELECT(db).FROM(AccountTable).stream()]
+        assert [a.name for a in out] == ["Fred"]

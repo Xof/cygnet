@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 import cygnet
@@ -19,8 +21,9 @@ def _psycopg_db() -> object:
     pytest.importorskip("psycopg")
     from cygnet.psycopg_db import PsycopgDB
 
-    # The constructor only stores the connection; None is never touched here.
-    return PsycopgDB(None)  # type: ignore[arg-type]
+    # The constructor reads only `autocommit` (to warn when it is off) and
+    # stores the connection; nothing else on it is touched here.
+    return PsycopgDB(SimpleNamespace(autocommit=True))  # type: ignore[arg-type]
 
 
 def _asyncpg_db() -> object:

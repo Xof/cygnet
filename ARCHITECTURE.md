@@ -33,7 +33,7 @@ edge) and `predicate.__invert__` → `expression.PrefixOp` (the reverse of
 | `cte.py` | WITH-clause / lateral sources that duck-type `TableProxy` | `CTE`, `RecursiveCTE`, `Lateral` |
 | `functions.py` | Curated PG function wrappers | `count`, `sum`, `coalesce`, `row_number`, `lag`/`lead`, … + `fn(name)` escape hatch |
 | `jsonb.py` / `arrays.py` / `fts.py` | Operator/function helpers for JSONB, arrays, full-text | `->`/`->>`/`@>`, `&&`/`ANY`/`ALL`, `to_tsvector`/`@@`/`ts_rank` |
-| `psycopg_db.py` | Reference psycopg3 adapter | `PsycopgDB` (imports psycopg; `$N`→`%s` translation; gated behind `[psycopg]` extra) |
+| `psycopg_db.py` | Reference psycopg3 adapter | `PsycopgDB` (imports psycopg ≥ 3.2; native `$N` via `AsyncRawCursor`, no translation; needs an `autocommit=True` connection; gated behind `[psycopg]` extra) |
 | `asyncpg_db.py` | Reference asyncpg adapter | `AsyncpgDB` (imports asyncpg; native `$N`, no translation; gated behind `[asyncpg]` extra; first cut — no `stream`/`column_defaults`) |
 | `stubs.py` | `python -m cygnet.stubs` codegen for IDE autocomplete | — |
 | `py.typed` | PEP 561 typed-library marker | — |
@@ -80,7 +80,7 @@ this is the enumeration.
 
 Non-obvious things a cold worker gets wrong. Each prevents a specific wrong action.
 
-- **`cygnet.lit(sql)` is raw, trusted, and *still* passes through the adapter's `$N`→`%s` regex.** A literal containing `$1` (or a `%`) gets rewritten. No parameter substitution happens inside `lit()` — it is a SQL-injection surface; never build it from untrusted input.
+- **`cygnet.lit(sql)` is raw and trusted.** No parameter substitution happens inside `lit()` — it is a SQL-injection surface; never build it from untrusted input. Both reference adapters send `$N` to the server unchanged, so a `$1` or `%` inside a literal is left alone; a custom adapter that rewrites placeholders would see `lit()` text too.
 - **Awaiting a builder twice re-renders and re-executes it.** Builders hold no rendered SQL/params between calls — intentional, so `.sql()`-then-`await` is safe, but a reused builder is a fresh query each time.
 - **`save()`'s upsert branch re-reads only DEFAULT-omitted columns, and cannot write NULL to a `DEFAULT`ed column.** A `None` field whose column has a schema `DEFAULT` is left out of both the `INSERT` column list and `DO UPDATE SET` (an existing row keeps its value) and is read back via `RETURNING`; with nothing omitted there is no `RETURNING`. Columns that *were* sent are not re-read, so triggers / generated columns / update-time logic can leave the object stale. Use `UPDATE` to write a literal NULL. Breaks: carrying the object's `None` into `SET` would make a `save()` of a partly built `AppKey` object NULL out existing rows (or fail on `NOT NULL DEFAULT`). ADR [0037](docs/adr/0037-save-upsert-leaves-defaulted-columns-alone-when-none.md).
 - **Bulk INSERT's per-row loop replicates `_extract_insert_fields` inline for speed.** `_render_bulk_insert` replays `_extract_insert_fields`' field-order classification inline for every row (a precomputed `(attr, column, is_dbkey, is_pk, is_defaulted)` plan + `getattr`); row 0's column list fixes the shape the other rows must match. It does **not** call `_extract_insert_fields` per row (that per-row call was the codebase's single largest CPU cost; ADR `PF1`). One deliberate difference: a `None` in a DEFAULT-bearing column renders the `DEFAULT` keyword for that cell, because one column list must serve every row, where single-row INSERT drops the column (ADR [0038](docs/adr/0038-insert-never-binds-null-where-postgresql-could-apply-a-default.md)). Breaks: changing the single-row classification in `_extract_insert_fields` without mirroring it in the bulk loop silently diverges bulk INSERT from single-row INSERT. Keep the same omit/raise rules, and an `AppKey`-None must still short-circuit (raise) *before* a cross-row shape mismatch is reported; `tests/test_bulk_insert_shape.py` and `tests/test_insert_defaults.py` are the guards.
@@ -99,8 +99,8 @@ Non-obvious things a cold worker gets wrong. Each prevents a specific wrong acti
 `Executor` maps rows back to dataclass instances via `meta.row_builder`
 (positional `cls(*row)` fast path, kwargs fallback; single-source) or
 `(left, right, …)` tuples (multi-source JOIN; `None` on a side signals an
-outer-join miss). `.sql()` renders without executing; `.stream()` async-iterates a
-server-side portal cursor instead of buffering. A `SelectBuilder` is itself a
+outer-join miss). `.sql()` renders without executing; `.stream()` async-iterates
+rows as they arrive (psycopg single-row mode) instead of buffering. A `SelectBuilder` is itself a
 `SQLRenderable`, so it drops into any expression position as a subquery with no
 wrapper.
 

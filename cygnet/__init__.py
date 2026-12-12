@@ -183,13 +183,11 @@ def lit(sql: str) -> Literal:
     This is the escape hatch when Cygnet's expression API doesn't cover
     your SQL construct.  Use with care: the string is trusted.
 
-    Caveat for adapters that translate placeholder syntax: the reference
-    psycopg adapter (cygnet.psycopg_db.PsycopgDB) rewrites every ``$\\d+``
-    substring in the final SQL to psycopg's ``%s`` form — including any
-    such substrings inside a ``lit()`` payload.  If you need a literal
-    ``$1`` string in a SQL fragment going through that adapter, write it
-    as ``'$' || '1'`` or similar.  Custom adapters that don't translate
-    placeholders are unaffected.
+    Caveat for adapters that translate placeholder syntax: an adapter that
+    rewrites ``$N`` placeholders into another style sees a ``lit()``
+    payload too, so text like ``'$1'`` inside it may be rewritten.  Both
+    reference adapters (PsycopgDB and AsyncpgDB) pass ``$N`` to the server
+    unchanged and are unaffected.
     """
     return Literal(sql=sql)
 
@@ -197,7 +195,7 @@ def lit(sql: str) -> Literal:
 def flush_column_defaults(db: DBAdapter | None = None) -> None:
     """Evict cached column-DEFAULT introspection results.
 
-    Cygnet caches the set of columns carrying a non-NULL DEFAULT on
+    Cygnet caches the set of columns carrying a DEFAULT (or identity) on
     first INSERT against each (adapter, table) pair, then reuses it on
     every subsequent INSERT — the round-trip to PG's catalog amortises
     away.  The cache is stable for the lifetime of the schema, but
@@ -451,12 +449,12 @@ class transaction:
     Instance reuse: a single `transaction(db)` instance can be reused
     across sequential `async with` blocks — `__aenter__` resets
     `self._savepoint` so the prior nested savepoint name never leaks
-    into a subsequent outermost BEGIN/COMMIT.  Concurrent re-entry of
-    the SAME transaction instance is unsupported (the `self._savepoint`
-    field would race); construct a fresh `transaction(db)` per task if
-    you need parallel transactional contexts on the same db handle —
-    and remember that the db adapter itself is also not task-local
-    (see the previous paragraph).
+    into a subsequent outermost BEGIN/COMMIT.  Entering an instance that
+    is already active (nested `async with t: async with t:`, or from
+    another task) raises `RuntimeError` before any SQL is sent (#62):
+    its one `self._savepoint` field cannot track two entries.  Nest with
+    a fresh `transaction(tx)` instead, and remember that the db adapter
+    itself is also not task-local (see the previous paragraph).
 
     Usage::
 
@@ -472,8 +470,27 @@ class transaction:
         # the outermost level.  Acts as the "am I the outermost?" signal
         # in __aexit__ — see the branch there.
         self._savepoint: str | None = None
+        # True from __aenter__ until __aexit__ finishes; guards re-entry of
+        # this instance while it is active (#62).
+        self._active = False
 
     async def __aenter__(self) -> Any:
+        if self._active:
+            raise RuntimeError(
+                "cygnet.transaction: this transaction instance is already "
+                "active; nest with a new cygnet.transaction(db) instead of "
+                "re-entering the same instance"
+            )
+        self._active = True
+        try:
+            return await self._enter()
+        except BaseException:
+            # A failed entry leaves no transaction for __aexit__ to close,
+            # so the instance must be enterable again.
+            self._active = False
+            raise
+
+    async def _enter(self) -> Any:
         # Reset _savepoint at every enter so a transaction instance can be
         # reused across multiple `async with` blocks without a stale
         # savepoint name leaking from a prior nested entry into a fresh
@@ -517,17 +534,28 @@ class transaction:
             self._savepoint = f"sp_{id(self)}"
             await self._db.execute(f"SAVEPOINT {self._savepoint}")
         else:
-            # Outermost layer: open a real transaction and claim the flag.
-            # Ordering matters: BEGIN is sent first so a failing execute()
-            # leaves the flag at False and the next transaction() call
-            # opens cleanly instead of trying to SAVEPOINT against nothing.
-            await self._db.execute("BEGIN")
+            # Outermost layer: claim the flag and the task identity, then
+            # open a real transaction.  Ordering matters (#62): the claim
+            # comes before awaiting BEGIN, because that await yields and a
+            # second task entering meanwhile must see the claim and hit the
+            # S10 guard above, rather than also take this outermost path
+            # and later COMMIT or ROLLBACK the first task's work.  The
+            # task identity is stored on the db (not self) to sit next to
+            # the `_in_transaction` state it protects.
             self._db._in_transaction = True
-            # Claim the task identity for the duration of the outermost
-            # transaction.  Stored on the db (not self) because the
-            # `_in_transaction` state is on the db — keeping ownership
-            # next to the state it protects.
             self._db._transaction_task = current_task
+            try:
+                await self._db.execute("BEGIN")
+            except BaseException:
+                # Undo the claim so the next transaction() opens cleanly
+                # instead of SAVEPOINTing against nothing.  BaseException
+                # covers a cancellation during the await.  If the cancel
+                # lands after the server ran BEGIN, the server is left in a
+                # transaction with the flag False; that window predates
+                # this ordering and is not handled here.
+                self._db._in_transaction = False
+                self._db._transaction_task = None
+                raise
         # Returns the original db, not self — the caller uses the same
         # connection handle for queries inside the block.
         return self._db
@@ -538,6 +566,12 @@ class transaction:
         exc_val: BaseException | None,
         exc_tb: Any,
     ) -> None:
+        try:
+            await self._exit(exc_type, exc_val)
+        finally:
+            self._active = False
+
+    async def _exit(self, exc_type: type | None, exc_val: BaseException | None) -> None:
         # Branch on "did __aenter__ open a savepoint?" rather than re-reading
         # _in_transaction: the flag is True for both inner and outer layers
         # while a nested transaction is active, so it can't distinguish them.

@@ -333,12 +333,11 @@ class TestSelfJoinRoundtrip:
         assert results == [("Active Author", "Live")]
 
     async def test_stream_yields_rows_in_a_transaction(self, setup_tables):
-        """SELECT.stream() against real PG via a portal cursor.
+        """SELECT.stream() against real PG (psycopg single-row mode).
 
-        Portal cursors require a transaction context; the typical wrapper
-        is `async with cygnet.transaction(db)`.  Streaming should yield
-        dataclass instances one at a time and reach the same total as
-        awaiting the same query would.
+        Streaming needs no transaction, but must work inside one too.
+        Streaming should yield dataclass instances one at a time and reach
+        the same total as awaiting the same query would.
         """
         db = setup_tables
         author = Author(id=None, name="Streaming Author")
@@ -356,8 +355,8 @@ class TestSelfJoinRoundtrip:
             .ORDER_BY(BookTable.id)
         )
 
-        # Stream via async-for.  PG requires a transaction for portal
-        # cursors — `async with cygnet.transaction(db)` provides it.
+        # Stream via async-for, inside a transaction (the stream then runs
+        # under its own savepoint; see PsycopgDB.stream).
         streamed: list[Book] = []
         async with cygnet.transaction(db) as tx:
             async for book in (

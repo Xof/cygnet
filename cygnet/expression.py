@@ -182,7 +182,8 @@ class DBAdapter(Protocol):
       rows incrementally for memory-efficient large reads.  Without
       it, ``SelectBuilder.stream()`` raises TypeError.
     - ``async column_defaults(table_name) -> set[str]`` — return the
-      set of columns on ``table_name`` carrying a non-NULL DEFAULT.
+      set of columns on ``table_name`` the server fills when omitted: a
+      non-NULL DEFAULT or an identity column.
       Without it, Cygnet falls back to the historical "emit every
       field including NULL" INSERT codegen.  ``table_name`` is the
       rendered SQL form (double-quoted where needed, e.g. ``"My Table"``),
