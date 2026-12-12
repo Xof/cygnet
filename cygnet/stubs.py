@@ -23,6 +23,21 @@
 # trade-off is intentional — a runtime auto-stub would add import
 # cost and a hidden codegen step, which conflicts with Cygnet's
 # "models are plain dataclasses" promise.
+#
+# The generator approximates what a parser and type-checker will accept
+# in the pasted text; it is not complete.  Known residuals -- inputs
+# deliberately left outside its scope, not bugs to patch one by one --
+# are listed here and in the _format_type docstring.  Record a newly
+# found one in those lists; widening the scope is a design decision.
+#
+# Residual: no imports are emitted for column or model types.  The
+# snippet relies on being pasted into the module that already defines
+# or imports them (including `typing` when a type renders as
+# `typing.Optional[...]`).
+#
+# Residual: a model or column class defined inside a function has no
+# spelling that resolves from module scope.  Its __qualname__ contains
+# `<locals>`, so the emitted text does not parse.
 
 from __future__ import annotations
 
@@ -84,7 +99,7 @@ def generate(module_path: str) -> str:
     for name, proxy in proxies:
         cls = proxy._meta.cls
         shadow_name = f"_{name}"
-        lines.append(f"    class {shadow_name}(TableProxy[{cls.__name__}]):")
+        lines.append(f"    class {shadow_name}(TableProxy[{cls.__qualname__}]):")
         # f.attr_name is the Python identifier, NOT f.column_name.
         # `Column("renamed")` overrides the SQL name but leaves the
         # attribute alone, and IDE autocomplete is about the Python
@@ -117,7 +132,7 @@ def generate(module_path: str) -> str:
     lines.append("    import cygnet")
     for name, proxy in proxies:
         cls = proxy._meta.cls
-        lines.append(f"    {name} = cygnet.Table({cls.__name__})")
+        lines.append(f"    {name} = cygnet.Table({cls.__qualname__})")
     lines.append("")
 
     return "\n".join(lines)
@@ -133,6 +148,13 @@ def _format_type(t: Any) -> str:
     This output is pasted into user source, so it must parse; the class
     name is emitted bare and the user is expected to have it in scope in
     the module the snippet is pasted into.
+
+    Residual (see the module header): a class nested inside a union or
+    generic is rendered by str(), which module-qualifies it
+    (`list[mymod.Status]`, `mymod.Plain | None`, and on 3.12/3.13
+    `typing.Optional[mymod.Plain]`).  The pasted text parses but
+    resolves only if that module name is in scope.  Fixing it needs a
+    recursive renderer.
     """
     # `isinstance(t, type)` is true for every class regardless of
     # metaclass (Enum, ABC, Protocol), which is what matters: str() of

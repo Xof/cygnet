@@ -10,13 +10,16 @@ import abc
 import ast
 import dataclasses
 import enum
+import runpy
 import sys
 import types
-from typing import Annotated
+from typing import Annotated, Protocol
+
+import pytest
 
 import cygnet
 from cygnet.annotations import DBKey
-from cygnet.stubs import generate
+from cygnet.stubs import _main, generate
 
 
 class TestGenerate:
@@ -121,6 +124,10 @@ class _Shape(abc.ABC):
     pass
 
 
+class _Drawable(Protocol):
+    def draw(self) -> None: ...
+
+
 class _Outer:
     class Inner:
         pass
@@ -135,6 +142,16 @@ class _Widget:
     plain: _Outer
     maybe: int | None
     tags: list[str]
+    drawable: _Drawable
+
+
+# A model class nested in another class (issue #35): the shadow-class generic
+# parameter and the else-branch constructor must name it as `_Models.Nested`,
+# the spelling that resolves in the module the snippet is pasted into.
+class _Models:
+    @dataclasses.dataclass
+    class Nested:
+        id: Annotated[int, DBKey]
 
 
 def _generate_for(monkeypatch, model) -> str:
@@ -155,6 +172,12 @@ class TestMetaclassColumnTypes:
         assert "<enum" not in out
         assert "<class" not in out
 
+    def test_protocol_column_renders_bare_name(self, monkeypatch):
+        """Protocol subclasses (metaclass _ProtocolMeta) take the same
+        `isinstance(t, type)` path as Enum and ABC."""
+        out = _generate_for(monkeypatch, _Widget)
+        assert "        drawable: ColumnProxy[_Drawable]" in out
+
     def test_generated_stub_parses(self, monkeypatch):
         out = _generate_for(monkeypatch, _Widget)
         ast.parse(out)
@@ -168,3 +191,46 @@ class TestMetaclassColumnTypes:
         assert "        plain: ColumnProxy[_Outer]" in out
         assert "        maybe: ColumnProxy[int | None]" in out
         assert "        tags: ColumnProxy[list[str]]" in out
+
+
+class TestNestedModelClass:
+    def test_model_class_rendered_by_qualname(self, monkeypatch):
+        out = _generate_for(monkeypatch, _Models.Nested)
+        assert "    class _WidgetTable(TableProxy[_Models.Nested]):" in out
+        assert "    WidgetTable = cygnet.Table(_Models.Nested)" in out
+        ast.parse(out)
+
+
+class TestMain:
+    """The `python -m cygnet.stubs` entry point."""
+
+    def test_prints_snippet_and_returns_zero(self, capsys):
+        assert _main(["tests.conftest"]) == 0
+        out = capsys.readouterr().out
+        assert out == generate("tests.conftest") + "\n"
+
+    def test_inserts_cwd_into_sys_path_when_missing(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "path", [p for p in sys.path if p != ""])
+        _main(["tests.conftest"])
+        assert sys.path[0] == ""
+
+    def test_does_not_duplicate_cwd_in_sys_path(self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "path", ["", *[p for p in sys.path if p != ""]])
+        _main(["tests.conftest"])
+        assert sys.path.count("") == 1
+
+    def test_missing_module_argument_exits_with_usage_error(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            _main([])
+        assert exc.value.code == 2
+        assert "python -m cygnet.stubs" in capsys.readouterr().err
+
+    def test_run_as_main_module(self, monkeypatch, capsys):
+        # Executes the `if __name__ == "__main__"` guard for real; the exit
+        # status of _main() reaches the shell through SystemExit.
+        monkeypatch.setattr(sys, "argv", ["cygnet.stubs", "tests.conftest"])
+        with pytest.warns(RuntimeWarning, match="found in sys.modules"):
+            with pytest.raises(SystemExit) as exc:
+                runpy.run_module("cygnet.stubs", run_name="__main__")
+        assert exc.value.code == 0
+        assert "class _AccountTable(TableProxy[Account]):" in capsys.readouterr().out
