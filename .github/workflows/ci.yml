@@ -72,15 +72,15 @@ jobs:
       - name: Install dependencies
         # --locked: fail loudly if uv.lock drifted from pyproject.toml
         # (CI should never silently resolve a different graph than what
-        # was committed).  --extra dev pulls in pytest / ruff / mypy /
-        # psycopg.
-        run: uv sync --locked --extra dev
+        # was committed).  --group dev pulls in pytest / ruff / mypy /
+        # psycopg (a PEP 735 group, so it stays out of published metadata).
+        run: uv sync --locked --group dev
 
       - name: Format check
-        run: uv run ruff format --check cygnet tests
+        run: uv run ruff format --check cygnet tests bench
 
       - name: Lint
-        run: uv run ruff check cygnet tests
+        run: uv run ruff check cygnet tests bench
 
       - name: Type check
         run: uv run mypy cygnet
@@ -152,7 +152,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --group dev
 
       - name: Integration tests
         env:
@@ -200,7 +200,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --locked --extra dev
+        run: uv sync --locked --group dev
 
       - name: Download coverage data
         uses: actions/download-artifact@v8
@@ -277,7 +277,7 @@ jobs:
         # alongside the project deps (not via uvx, which would isolate
         # it from what we want to audit).
         run: |
-          uv sync --locked --extra dev
+          uv sync --locked --group dev
           uv pip install pip-audit
 
       - name: Run pip-audit
@@ -330,7 +330,7 @@ jobs:
           enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --locked --extra dev --extra bench
+        run: uv sync --locked --group dev --group bench
 
       - name: Run benchmarks
         env:
@@ -352,27 +352,30 @@ jobs:
 
       # ── Branch runs only: pull main's last bench artifact and diff ─────
       # When the run was dispatched on a ref other than main, fetch the most
-      # recent successful main-branch bench-results artifact and emit a
+      # newest unexpired main-branch bench-results artifact and emit a
       # per-benchmark delta against the current run.  (This was keyed on the
       # pull_request event before CI became dispatch-only; the ref test is
       # the equivalent question — "is this run a candidate, not the
       # baseline?" — for a manually dispatched run.)  Graceful when the baseline is missing (first PR after
-      # a fresh repo, retention expired, etc.) — the `|| true` guarantees
-      # the step doesn't fail the job, in keeping with the advisory-only
+      # a fresh repo, retention expired, etc.) — the `|| echo` fallbacks
+      # keep the step from failing the job, in keeping with the advisory-only
       # contract.
+      #
+      # The artifact is looked up directly rather than via "newest successful
+      # main run": the weekly schedule run skips every job but `audit`, so it
+      # concludes success with no bench-results artifact and, after each
+      # Monday, would shadow the real baseline.  The bench job uploads with
+      # `if: always()`, so the artifact can also exist on a non-success run.
 
       - name: Download main baseline (branch runs only)
         if: github.ref != 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          LATEST=$(gh run list \
-            --branch main \
-            --workflow CI \
-            --status success \
-            --limit 1 \
-            --json databaseId \
-            --jq '.[0].databaseId' || echo "")
+          LATEST=$(gh api \
+            "repos/${{ github.repository }}/actions/artifacts?name=bench-results&per_page=50" \
+            --jq '[.artifacts[] | select(.workflow_run.head_branch == "main" and (.expired | not))][0].workflow_run.id // empty' \
+            || echo "")
           if [ -n "$LATEST" ]; then
             mkdir -p baseline
             gh run download "$LATEST" --name bench-results --dir baseline \

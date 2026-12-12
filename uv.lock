@@ -157,6 +157,11 @@ source = { editable = "." }
 asyncpg = [
     { name = "asyncpg" },
 ]
+psycopg = [
+    { name = "psycopg", extra = ["binary"] },
+]
+
+[package.dev-dependencies]
 bench = [
     { name = "asyncpg" },
     { name = "django" },
@@ -173,28 +178,31 @@ dev = [
     { name = "pytest-cov" },
     { name = "ruff" },
 ]
-psycopg = [
-    { name = "psycopg", extra = ["binary"] },
-]
 
 [package.metadata]
 requires-dist = [
     { name = "asyncpg", marker = "extra == 'asyncpg'", specifier = ">=0.29" },
-    { name = "asyncpg", marker = "extra == 'bench'", specifier = ">=0.29" },
-    { name = "asyncpg", marker = "extra == 'dev'", specifier = ">=0.29" },
-    { name = "django", marker = "extra == 'bench'", specifier = ">=5" },
-    { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
-    { name = "psycopg", extras = ["binary"], marker = "extra == 'bench'", specifier = ">=3.1" },
-    { name = "psycopg", extras = ["binary"], marker = "extra == 'dev'", specifier = ">=3.1" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'psycopg'", specifier = ">=3.1" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
-    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
-    { name = "pytest-benchmark", marker = "extra == 'bench'", specifier = ">=4" },
-    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
-    { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'bench'", specifier = ">=2.0" },
 ]
-provides-extras = ["psycopg", "asyncpg", "dev", "bench"]
+provides-extras = ["psycopg", "asyncpg"]
+
+[package.metadata.requires-dev]
+bench = [
+    { name = "asyncpg", specifier = ">=0.29" },
+    { name = "django", specifier = ">=5" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
+    { name = "pytest-benchmark", specifier = ">=4" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
+]
+dev = [
+    { name = "asyncpg", specifier = ">=0.29" },
+    { name = "mypy", specifier = ">=1.10" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
+    { name = "pytest", specifier = ">=8.0" },
+    { name = "pytest-asyncio", specifier = ">=0.23" },
+    { name = "pytest-cov", specifier = ">=5.0" },
+    { name = "ruff", specifier = ">=0.4" },
+]
 
 [[package]]
 name = "django"

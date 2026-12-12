@@ -1132,7 +1132,7 @@ the alternatives that were rejected — is in **[THEORY.md](THEORY.md)**.
 Development requires [`uv`](https://docs.astral.sh/uv/) as the package
 manager — install it via your platform's package manager (Homebrew /
 apt / `pipx install uv`) before the steps below. `just bootstrap`
-runs `uv sync --extra dev` which honours the checked-in `uv.lock` for
+runs `uv sync --group dev` which honours the checked-in `uv.lock` for
 reproducible installs.
 
 ```

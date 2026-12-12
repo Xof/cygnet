@@ -1,0 +1,57 @@
+# test_tooling_config.py — Guards for repo-level tooling config that has no
+# other test coverage: published-metadata hygiene, lint scope, ignore rules and
+# the CI bench-baseline lookup.  These read files as text/TOML on purpose; the
+# defects they pin (dev extras leaking into wheel metadata, bench/ drifting out
+# of lint, the baseline lookup landing on a cron run) are invisible to the
+# behavioural suite.
+
+from __future__ import annotations
+
+import pathlib
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+JUSTFILE = (ROOT / "justfile").read_text()
+PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())
+
+
+def test_dev_and_bench_are_dependency_groups_not_published_extras() -> None:
+    # Extras end up in wheel METADATA (Provides-Extra) and advertise
+    # test/benchmark tooling to every consumer; PEP 735 groups do not.
+    extras = PYPROJECT["project"]["optional-dependencies"]
+    assert set(extras) == {"psycopg", "asyncpg"}
+    assert {"dev", "bench"} <= set(PYPROJECT["dependency-groups"])
+
+
+def test_ci_and_justfile_do_not_use_removed_extras() -> None:
+    # `uv sync --extra dev` errors once the extra is gone.
+    assert "--extra" not in CI
+    assert "--extra" not in JUSTFILE
+
+
+def test_bench_is_in_ruff_targets() -> None:
+    # bench/ already passes ruff; the targets must include it so it stays that way.
+    for text in (CI, JUSTFILE):
+        for line in text.splitlines():
+            if "ruff" in line and "cygnet tests" in line:
+                assert "bench" in line, line
+
+
+def test_gitignore_covers_bench_outputs() -> None:
+    ignored = (ROOT / ".gitignore").read_text().splitlines()
+    for entry in ("bench-result.json", ".benchmarks/", "baseline/"):
+        assert entry in ignored
+
+
+def test_bench_baseline_is_looked_up_by_artifact_not_latest_main_run() -> None:
+    # The newest successful main run after each Monday is the weekly audit-only
+    # cron run, which has no bench-results artifact.
+    assert "actions/artifacts?name=bench-results" in CI
+    step = CI.split("Download main baseline")[1].split("Compare against baseline")[0]
+    assert "gh run list" not in step
+
+
+def test_bench_compare_header_does_not_claim_pull_request_events() -> None:
+    header = (ROOT / "bench" / "_compare.py").read_text().split("from __future__")[0]
+    assert "pull_request" not in header

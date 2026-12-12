@@ -44,6 +44,12 @@ docs/*
 # decision plus a generated index (see docs/adr/README.md).
 !docs/adr/
 
+# Benchmark outputs: CI's --benchmark-json target, pytest-benchmark's autosave
+# dir, and the downloaded main baseline used for the PR-style diff.
+bench-result.json
+.benchmarks/
+baseline/
+
 # cProfile dumps written by `just profile --save` (bench/profile_hotspots.py).
 bench/.profiles/
 

@@ -21,26 +21,26 @@ default:
 
 # Create venv and install all dev dependencies (lockfile-pinned).
 bootstrap:
-    uv sync --extra dev
+    uv sync --group dev
     @echo "Run: source .venv/bin/activate"
 
 # Re-sync dependencies into .venv from pyproject.toml + uv.lock.
 install:
-    uv sync --extra dev
+    uv sync --group dev
 
 # ── Linting and types ─────────────────────────────────────────────────────────
 
 lint:
-    uv run ruff check cygnet tests
+    uv run ruff check cygnet tests bench
 
 lint-fix:
-    uv run ruff check --fix cygnet tests
+    uv run ruff check --fix cygnet tests bench
 
 fmt:
-    uv run ruff format cygnet tests
+    uv run ruff format cygnet tests bench
 
 fmt-check:
-    uv run ruff format --check cygnet tests
+    uv run ruff format --check cygnet tests bench
 
 typecheck:
     uv run mypy cygnet
@@ -68,12 +68,12 @@ test-all: pg-up
 check: fmt-check lint typecheck test
 
 # ── Benchmarks ────────────────────────────────────────────────────────────────
-# Bench dependencies live in the [bench] extra so regular dev installs
+# Bench dependencies live in the `bench` dependency group so regular dev installs
 # stay light.  Run `just bootstrap-bench` once to install them.
 
 # Add the bench dependency group to the existing venv.
 bootstrap-bench:
-    uv sync --extra dev --extra bench
+    uv sync --group dev --group bench
 
 # Render + overhead benchmarks (no DB needed).  Fast (~5s); good for
 # regression-checking Cygnet's hot rendering paths during development.
