@@ -2,8 +2,9 @@
 #
 # Defines the model dataclasses and table proxies used across all test files,
 # plus FakeDB: a minimal in-memory mock that captures SQL and params without
-# touching a real database.  FakeDB conforms to Cygnet's db adapter protocol
-# (execute + execute_one) and records every call for assertion.
+# touching a real database.  FakeDB satisfies Cygnet's DBAdapter protocol
+# (verified by tests/test_adapter_protocol.py) and records every call for
+# assertion.
 
 from __future__ import annotations
 
@@ -68,17 +69,21 @@ DocTable = cygnet.Table(Doc)
 class FakeDB:
     """Captures SQL and params; returns whatever rows you pre-load.
 
-    This is the reference implementation of Cygnet's db adapter protocol.
-    Any real adapter (see cygnet/psycopg_db.py:PsycopgDB) must provide
-    the same execute/execute_one signatures.  stream() is
-    optional; SelectBuilder.stream() probes for it via hasattr.
-    _in_transaction is required for cygnet.transaction() nesting detection.
+    A minimal DBAdapter for unit tests.  Any real adapter (see
+    cygnet/psycopg_db.py:PsycopgDB) must provide the same execute/execute_one
+    signatures.  stream() is optional; SelectBuilder.stream() probes for it via
+    hasattr.  _in_transaction and _transaction_task are required for
+    cygnet.transaction() nesting and task-locality detection.
     """
 
     def __init__(self, rows: list | None = None) -> None:
         self.calls: list[tuple[str, list]] = []
         self._rows = rows or []
         self._in_transaction = False
+        # Part of the DBAdapter protocol (task-locality guard in
+        # cygnet.transaction); without it isinstance(FakeDB(), DBAdapter) is
+        # False.  tests/test_adapter_protocol.py pins this.
+        self._transaction_task: Any = None
 
     async def execute(self, sql: str, params: list | None = None) -> list:
         self.calls.append((sql, params or []))

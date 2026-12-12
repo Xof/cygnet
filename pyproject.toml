@@ -54,23 +54,27 @@ psycopg = [
 asyncpg = [
     "asyncpg>=0.29",
 ]
+# PEP 735 dependency groups: development-only, so (unlike extras) they are not
+# written into the wheel's METADATA and never appear as `Provides-Extra` on
+# PyPI.  `uv sync` installs `dev` by default; add `--group bench` for benchmarks.
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
     "ruff>=0.4",
     "mypy>=1.10",
-    # Reference adapter is needed for integration tests + the FakeDB
-    # protocol parity check.  Pinned to the same floor as the [psycopg]
-    # extra; keep these in sync.
+    # Reference adapter is needed for integration tests and for the
+    # DBAdapter conformance test (tests/test_adapter_protocol.py).  Pinned to
+    # the same floor as the [psycopg] extra; keep these in sync.
     "psycopg[binary]>=3.1",
     # asyncpg adapter + its integration tests (tests/integration/test_asyncpg_adapter).
     "asyncpg>=0.29",
 ]
 # Optional: micro/macro benchmarks + cross-ORM comparison.  Heavy
 # dependencies (Django, SQLAlchemy) live here so regular `dev` installs
-# stay light.  Install with `pip install -e ".[bench]"` or the
-# `just bootstrap-bench` target.
+# stay light.  Install with `uv sync --group bench`, `pip install --group bench -e .`
+# (pip >= 25.1) or the `just bootstrap-bench` target.
 bench = [
     "pytest-benchmark>=4",
     "django>=5",

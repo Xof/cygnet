@@ -1,7 +1,8 @@
 # _compare.py — Diff two pytest-benchmark JSON outputs as markdown.
 #
-# Used by the CI bench job on pull_request events: downloads main's
-# latest bench-results artifact, compares each benchmark's median
+# Used by the CI bench job on runs dispatched on a ref other than main
+# (CI is dispatch-only): downloads main's latest bench-results
+# artifact, compares each benchmark's median
 # against the current run, and emits a markdown table for
 # $GITHUB_STEP_SUMMARY.  Advisory-only — the comparison never fails
 # the job; it just surfaces the deltas.
