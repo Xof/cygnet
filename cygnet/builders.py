@@ -97,6 +97,68 @@ def _check_table_source(arg: Any, where: str) -> None:
     )
 
 
+def _reject_lateral(arg: Any, where: str) -> None:
+    """Refuse a Lateral where only its name would be rendered (#68.2).
+
+    A Lateral's subquery is emitted only by the JOIN renderer; in SELECT
+    FROM, UPDATE … FROM or DELETE … USING the executor writes the bare
+    source name, which PG then reports as an undefined relation.
+    """
+    if isinstance(arg, Lateral):
+        raise TypeError(
+            f"{where} does not accept a Lateral ({arg._name!r}); join it with "
+            f"JOIN_LATERAL / LEFT_JOIN_LATERAL, or wrap the subquery in "
+            f"cygnet.cte() and add it with WITH()"
+        )
+
+
+def _check_dml_target(arg: Any, where: str) -> None:
+    """Validate an INSERT / UPDATE / DELETE target: a model TableProxy only.
+
+    CTEs and laterals are read-only relations in PG, so accepting one here
+    only defers the failure to the server (#68.2).
+    """
+    if isinstance(arg, TableProxy):
+        return
+    if isinstance(arg, CTE | RecursiveCTE):
+        raise TypeError(
+            f"{where} expects a TableProxy; a {type(arg).__name__} "
+            f"({arg._name!r}) cannot be the target of INSERT / UPDATE / DELETE"
+        )
+    if isinstance(arg, type) and hasattr(arg, "__dataclass_fields__"):
+        raise TypeError(
+            f"{where} expects a TableProxy, got the dataclass class "
+            f"{arg.__name__!r} directly.  Wrap it: cygnet.Table({arg.__name__})."
+        )
+    raise TypeError(f"{where} expects a TableProxy, got {type(arg).__name__}: {arg!r}")
+
+
+def _check_ctes(ctes: tuple[Any, ...], where: str) -> None:
+    """Validate WITH() arguments up front (#68.4).
+
+    Without this, a SelectBuilder or TableProxy passed by mistake fails as
+    an AttributeError at render time, and a Lateral would be rendered as a
+    plain CTE whose correlated references PG cannot resolve.
+    """
+    for c in ctes:
+        if isinstance(c, CTE | RecursiveCTE) and not isinstance(c, Lateral):
+            continue
+        if isinstance(c, Lateral):
+            raise TypeError(
+                f"{where} does not accept a Lateral ({c._name!r}); join it "
+                f"with JOIN_LATERAL / LEFT_JOIN_LATERAL instead"
+            )
+        if isinstance(c, SelectBuilder):
+            raise TypeError(
+                f"{where} expects a CTE, got a SelectBuilder; wrap it first: "
+                f"cygnet.cte(name, builder)"
+            )
+        raise TypeError(
+            f"{where} expects a CTE from cygnet.cte() / cygnet.recursive_cte(), "
+            f"got {type(c).__name__}: {c!r}"
+        )
+
+
 @dataclass(frozen=True)
 class _LockClause:
     """`FOR { UPDATE | SHARE | NO KEY UPDATE | KEY SHARE } [OF …] [NOWAIT|SKIP LOCKED]`.
@@ -223,6 +285,7 @@ class SelectBuilder(_Builder):
             .WITH(active, recent)
             .WITH(active).WITH(recent)
         """
+        _check_ctes(ctes, "WITH")
         self._ctes.extend(ctes)
         return self
 
@@ -233,6 +296,7 @@ class SelectBuilder(_Builder):
 
     def FROM(self, table: TableSource) -> SelectBuilder:
         _check_table_source(table, "SELECT … FROM")
+        _reject_lateral(table, "SELECT … FROM")
         self._table = table
         return self
 
@@ -744,7 +808,7 @@ class InsertBuilder(_Builder):
         "merge two targets" semantics in INSERT SQL, so clobber is the
         honest behaviour rather than an ambiguous merge).
         """
-        _check_table_source(table, "INSERT … INTO")
+        _check_dml_target(table, "INSERT … INTO")
         _reject_aliased_dml(table, "INSERT … INTO")
         self._table = table
         return self
@@ -964,6 +1028,17 @@ class UpdateBuilder(_Builder):
         # Multiple FROM tables append; the WHERE clause carries the
         # join condition.  PG-specific extension to standard SQL.
         self._from_tables: list[TableSource] = []
+        # CTEs prefixed as `WITH … UPDATE`, so FROM(cte) has something to
+        # refer to (#68.2).
+        self._ctes: list[CTE | RecursiveCTE] = []
+
+    def WITH(self, *ctes: CTE | RecursiveCTE) -> UpdateBuilder:  # noqa: N802
+        """Prefix CTEs onto this UPDATE (`WITH name AS (…) UPDATE …`),
+        typically to read SET values from one via `.FROM(cte)`.  Calls
+        accumulate, as on SELECT."""
+        _check_ctes(ctes, "UPDATE … WITH")
+        self._ctes.extend(ctes)
+        return self
 
     def WHERE(self, predicate: SQLRenderable | _All) -> UpdateBuilder:
         self._predicates.append(predicate)
@@ -985,7 +1060,7 @@ class UpdateBuilder(_Builder):
         # no .SET(...).SET(...) accumulation pattern by design — UPDATE has
         # a single SET clause in SQL, and merging kwargs across calls would
         # invite confusion about which call's values win.
-        _check_table_source(table, "UPDATE … SET")
+        _check_dml_target(table, "UPDATE … SET")
         _reject_aliased_dml(table, "UPDATE … SET")
         self._table = table
         self._obj = obj
@@ -1003,6 +1078,7 @@ class UpdateBuilder(_Builder):
         """
         for t in tables:
             _check_table_source(t, "UPDATE … FROM")
+            _reject_lateral(t, "UPDATE … FROM")
         self._from_tables.extend(tables)
         return self
 
@@ -1038,6 +1114,16 @@ class DeleteBuilder(_Builder):
         # (DELETE … USING other …).  PG's syntactic mirror of UPDATE FROM
         # — same convention: WHERE carries the join condition.
         self._using_tables: list[TableSource] = []
+        # CTEs prefixed as `WITH … DELETE`, so USING(cte) resolves (#68.2).
+        self._ctes: list[CTE | RecursiveCTE] = []
+
+    def WITH(self, *ctes: CTE | RecursiveCTE) -> DeleteBuilder:  # noqa: N802
+        """Prefix CTEs onto this DELETE (`WITH name AS (…) DELETE …`),
+        typically to filter through one via `.USING(cte)`.  Calls
+        accumulate, as on SELECT."""
+        _check_ctes(ctes, "DELETE … WITH")
+        self._ctes.extend(ctes)
+        return self
 
     def FROM(self, table: TableProxy[Any]) -> DeleteBuilder:
         """Set the DELETE target table.
@@ -1046,7 +1132,7 @@ class DeleteBuilder(_Builder):
         (same rationale as InsertBuilder.INTO: SQL has a single DELETE
         target slot, so clobber is the honest behaviour).
         """
-        _check_table_source(table, "DELETE FROM")
+        _check_dml_target(table, "DELETE FROM")
         _reject_aliased_dml(table, "DELETE FROM")
         self._table = table
         return self
@@ -1059,6 +1145,7 @@ class DeleteBuilder(_Builder):
         """
         for t in tables:
             _check_table_source(t, "DELETE … USING")
+            _reject_lateral(t, "DELETE … USING")
         self._using_tables.extend(tables)
         return self
 

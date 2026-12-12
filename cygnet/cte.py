@@ -2,9 +2,9 @@
 # WITH RECURSIVE, plus LATERAL subqueries.
 #
 # Three closely-related shapes live here:
-#   CTE           → plain non-recursive WITH name AS (SELECT …)
-#   RecursiveCTE  → WITH RECURSIVE name(cols) AS (anchor UNION ALL step)
-#   Lateral       → LATERAL (SELECT …) alias in FROM / JOIN
+#   CTE           → plain non-recursive WITH name(cols) AS (SELECT …)
+#   RecursiveCTE  → WITH RECURSIVE name(cols) AS (anchor UNION [ALL] step)
+#   Lateral       → LATERAL (SELECT …) alias(cols) in JOIN
 # All three duck-type TableProxy's interface so the executor can render
 # FROM / JOIN / column-ref paths without special-casing.  Column
 # attributes are stamped at construction time so `cte.id == 5` returns a
@@ -23,11 +23,16 @@
 #   _meta.pk            → None (CTEs have no PK; gates get/save paths)
 #   _meta.cls           → used only for error messages (cls.__name__)
 #   _alias              → mirrors TableProxy's alias attribute (None for now)
+#   _meta.row_builder   → row → namedtuple, so a bare SELECT FROM / JOIN of a
+#                         CTE hydrates (#68.1) the way a model table does
 # Any executor path that reaches for something outside this surface will
 # AttributeError loudly — preferable to silent wrong behaviour.
 
 from __future__ import annotations
 
+import keyword
+from collections import namedtuple
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +62,77 @@ class _PseudoField:
     python_type: type = type(None)
 
 
+def _validated_columns(
+    owner: Any, cols: Any, instance_attrs: frozenset[str], *, inferred: bool
+) -> list[str]:
+    """Check CTE column names before they are stamped as attributes (#68.3).
+
+    The names become three things at once: attributes set with setattr on the
+    CTE object, namedtuple fields for row hydration (#68.1), and the SQL
+    column-alias list (#59).  A name that collides with the object's own
+    surface (``_name``, ``table_name``, ``anchor`` …) would overwrite internal
+    state or hit a setter-less property; a duplicate would make the second
+    proxy silently replace the first and the SQL ambiguous.  namedtuple
+    additionally refuses non-identifiers, keywords and leading underscores,
+    so those are rejected here, at construction, with a message that names the
+    cause instead of failing later.
+    """
+    label = f"{type(owner).__name__} {owner._name!r}"
+    # A bare string is iterable, so list("total") would quietly become five
+    # one-letter columns.
+    if isinstance(cols, str) or not isinstance(cols, list | tuple):
+        raise TypeError(f"{label}: columns must be a list of str, got {cols!r}")
+    names = list(cols)
+    if not names:
+        raise ValueError(f"{label}: needs at least one column")
+    hint = (
+        "; pass columns=[...] to name the CTE's columns explicitly" if inferred else ""
+    )
+    seen: set[str] = set()
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"{label}: column names must be str, got {name!r}")
+        if not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(
+                f"{label}: column name {name!r} is not a usable Python identifier{hint}"
+            )
+        if name.startswith("_"):
+            raise ValueError(
+                f"{label}: column name {name!r} must not start with an underscore{hint}"
+            )
+        if name in seen:
+            raise ValueError(f"{label}: duplicate column name {name!r}{hint}")
+        seen.add(name)
+    from .proxy import check_reserved_names
+
+    try:
+        check_reserved_names(label, names, type(owner), instance_attrs)
+    except ValueError as exc:
+        raise ValueError(f"{exc}{hint}") from None
+    return names
+
+
+def _make_row_builder(name: str, cols: list[str]) -> Callable[[Any], Any]:
+    # A namedtuple keeps tuple semantics (what an explicit projection already
+    # returns) while exposing the columns by name.  The CTE name is only a
+    # debugging label, so fall back when it is not a valid type name.
+    typename = name if name.isidentifier() and not keyword.iskeyword(name) else "Row"
+    # typename is dynamic, which mypy's namedtuple plugin cannot model.
+    row_type: Any = namedtuple(typename, cols)  # type: ignore[misc]
+    build: Callable[[Any], Any] = row_type._make
+    return build
+
+
+# Per-instance attributes of CTE / Lateral; the class surface is scanned by
+# check_reserved_names itself.
+_CTE_INSTANCE_ATTRS = frozenset({"_name", "_builder", "_cols", "_alias", "row_builder"})
+# RecursiveCTE's anchor / step are public, assignable slots, so a column with
+# either name would be clobbered by (or clobber) the recursive bodies.
+_RECURSIVE_INSTANCE_ATTRS = frozenset(
+    {"_name", "_cols", "_alias", "_union_kw", "row_builder", "anchor", "step"}
+)
+
+
 class CTE:
     """A WITH-clause CTE bound to a name + inner SelectBuilder.
 
@@ -75,7 +151,15 @@ class CTE:
     ) -> None:
         self._name = name
         self._builder = builder
-        self._cols = self._resolve_columns(builder, columns)
+        self._cols = _validated_columns(
+            self,
+            self._resolve_columns(builder, columns),
+            _CTE_INSTANCE_ATTRS,
+            inferred=columns is None,
+        )
+        if columns is not None:
+            self._check_width(builder)
+        self.row_builder = _make_row_builder(name, self._cols)
         # _alias mirrors TableProxy's alias attribute so executor code that
         # checks `if jt._alias:` works against a CTE without crashing.
         # CTEs don't currently support .AS() — the WITH name is the alias.
@@ -85,8 +169,8 @@ class CTE:
         # Why setattr instead of __getattr__: stamping makes the column
         # set fixed at construction time and observable via dir(), and
         # avoids the cost of intercepting *every* attribute lookup.  The
-        # downside (collisions with class methods / properties) is fine
-        # here because the CTE class deliberately exposes a tiny surface.
+        # cost is that a column may collide with the CTE's own attributes;
+        # _validated_columns above rejects those names before stamping.
         from .proxy import ColumnProxy
 
         for col in self._cols:
@@ -101,25 +185,36 @@ class CTE:
 
     # Column-name resolution order (each falls through to the next):
     #   1. explicit columns=[...] argument            — authoritative
-    #   2. bare SELECT FROM T (no projected columns)  — inherit T's fields
+    #   2. bare SELECT FROM T (no projected columns)  — the fields of T and of
+    #      every JOINed source, mirroring what the executor projects
     #   3. explicit projection list of ColumnProxies  — read attr_name off each
+    # Inferred names are Python attribute names, so cte.user_name mirrors
+    # T.user_name even when the field is Column("uname")-renamed.  The
+    # executor always emits them as the CTE's column-alias list (#59), which
+    # renames the inner SQL column to the attr name PG then exposes.
     # Anything else (lit / fn / op in the projection without an alias) is
     # opaque — Cygnet can't recover a stable column name from a raw SQL
     # fragment, so we raise rather than guess.
     def _resolve_columns(self, builder: Any, columns: list[str] | None) -> list[str]:
         if columns is not None:
-            return list(columns)
+            # Returned as given: _validated_columns must still see a bare
+            # str to reject it, which list() here would hide.
+            return columns
         from .proxy import ColumnProxy
 
         # Bare SELECT(db).FROM(T): inherit the model's column names so
-        # `WITH x AS (SELECT * FROM T) SELECT x.id FROM x` works.
+        # `WITH x AS (SELECT * FROM T) SELECT x.id FROM x` works.  JOINed
+        # sources are included because the executor projects their fields
+        # too (#59.3); an alias list covering only T would leave the joined
+        # columns under their inner names, duplicating e.g. "id".
         if not builder._columns:
             if builder._table is None:
                 raise ValueError(
                     "CTE column inference needs the inner SELECT to have "
                     "either explicit columns or a FROM(T) — neither found"
                 )
-            return [f.attr_name for f in builder._table._meta.fields]
+            sources = [builder._table] + [jt for _kind, jt, _on in builder._joins]
+            return [f.attr_name for t in sources for f in t._meta.fields]
         # Explicit column list: each must be a ColumnProxy whose attr name
         # we can read off.  Anything else (lit / op / fn) is opaque and
         # the user must supply columns=[...] explicitly.
@@ -133,6 +228,27 @@ class CTE:
                     f"{c!r}; pass columns=[...] to cygnet.cte() explicitly"
                 )
         return names
+
+    def _check_width(self, builder: Any) -> None:
+        # PG rejects an alias list longer than the projection but silently
+        # keeps inner names for the columns a shorter list leaves out, so
+        # only the short case would otherwise go unnoticed.  The count is
+        # one output column per SELECT argument, or every field of the FROM
+        # and JOINed sources for a bare SELECT; a lit() that expands to
+        # several columns is outside this check (see cte()'s docstring).
+        if builder._columns:
+            width = len(builder._columns)
+        elif builder._table is not None:
+            sources = [builder._table] + [jt for _kind, jt, _on in builder._joins]
+            width = sum(len(t._meta.fields) for t in sources)
+        else:
+            # Nothing to count; the executor rejects this SELECT at render.
+            return
+        if len(self._cols) != width:
+            raise ValueError(
+                f"CTE {self._name!r}: columns=[...] names {len(self._cols)} "
+                f"column(s) but the inner SELECT projects {width}"
+            )
 
     # ── TableProxy-shaped surface used by the executor ──────────────────
     # Every property below exists *only* to satisfy something the executor
@@ -190,15 +306,28 @@ def cte(
 
     Most calls don't need `columns`: if the inner SelectBuilder uses
     explicit column references (cygnet.SELECT(db, T.id, T.name)) or a
-    bare SELECT FROM T, the column names are inferred.  Supply columns
-    explicitly when the inner SELECT uses opaque expressions like
-    cygnet.fn(...) or cygnet.lit(...).
+    bare SELECT FROM T, the column names are inferred from the fields'
+    Python attribute names.  Supply columns explicitly when the inner SELECT uses opaque
+    expressions like cygnet.fn(...) or cygnet.lit(...), or to rename.
+    The names are always rendered as the CTE's column-alias list,
+    `name(c1, c2) AS (...)`.
+
+    Column names must be Python identifiers that do not start with an
+    underscore and do not collide with the CTE's own attributes.
+
+    When `columns` is given, its length is checked against the inner
+    SELECT's projection, counting each argument of `SELECT(db, ...)` as one
+    output column (or every field of the FROM and JOINed sources for a bare
+    `SELECT(db).FROM(T)`).  A `cygnet.lit()` fragment that expands to
+    several columns is outside this check; split it into one `lit()` per
+    column.  For a set-operation inner query the left operand's projection
+    is counted.
     """
     return CTE(name, builder, columns)
 
 
 class RecursiveCTE:
-    """A `WITH RECURSIVE name(cols) AS (anchor UNION ALL step)` block.
+    """A `WITH RECURSIVE name(cols) AS (anchor UNION [ALL] step)` block.
 
     Recursive CTEs reference themselves in the recursive step, so the
     CTE proxy must exist BEFORE its bodies do.  The expected pattern:
@@ -225,16 +354,26 @@ class RecursiveCTE:
     ``AttributeError`` deep in the executor rather than at the assignment site.
     The render-time None-check catches the common "forgot to set one" mistake
     with a clear error; supplying the wrong *type* is the fail-loud-later case.
+
+    `union=True` joins anchor and step with UNION instead of UNION ALL, so
+    rows already produced are discarded and the recursion stops on cyclic
+    data (#68.5).
     """
 
-    def __init__(self, name: str, columns: list[str]) -> None:
+    def __init__(self, name: str, columns: list[str], *, union: bool = False) -> None:
         if not columns:
             raise ValueError(
                 "recursive_cte requires an explicit columns=[...]; "
                 "they must be available before the recursive step is built"
             )
         self._name = name
-        self._cols = list(columns)
+        # Validated before anchor / step exist so a column named "anchor"
+        # is refused rather than silently overwritten by the slot below.
+        self._cols = _validated_columns(
+            self, columns, _RECURSIVE_INSTANCE_ATTRS, inferred=False
+        )
+        self._union_kw = "UNION" if union else "UNION ALL"
+        self.row_builder = _make_row_builder(name, self._cols)
         self._alias: str | None = None
         # User-assigned bodies.  Both must be populated before the CTE
         # is rendered; the executor checks at render time.
@@ -285,14 +424,21 @@ class RecursiveCTE:
         return type(self)
 
 
-def recursive_cte(name: str, columns: list[str]) -> RecursiveCTE:
+def recursive_cte(
+    name: str, columns: list[str], *, union: bool = False
+) -> RecursiveCTE:
     """Build a forward-declared recursive CTE.
 
     Returns a RecursiveCTE whose column refs are available immediately
     so the recursive step can reference them.  Set `.anchor` and `.step`
     before using the CTE in an outer SELECT.
+
+    Anchor and step are joined with UNION ALL by default.  Pass
+    `union=True` for UNION, which drops duplicate rows and so terminates a
+    traversal over cyclic data (a graph with a loop).  Column names follow
+    the same rules as cte().
     """
-    return RecursiveCTE(name, columns)
+    return RecursiveCTE(name, columns, union=union)
 
 
 # Lateral is *the* legitimate use of CTE as a base class: the storage
@@ -303,7 +449,7 @@ def recursive_cte(name: str, columns: list[str]) -> RecursiveCTE:
 # its internal state shape is different enough (anchor + step instead of
 # a single builder) that inheritance would force awkward overrides.
 class Lateral(CTE):
-    """A LATERAL subquery — `LATERAL (inner_sql) alias` — usable as the
+    """A LATERAL subquery — `LATERAL (inner_sql) alias(cols)` — usable as the
     right side of a JOIN where the inner SELECT can correlate to columns
     from preceding FROM/JOIN tables.
 
@@ -313,9 +459,9 @@ class Lateral(CTE):
     the executor via `isinstance(jt, Lateral)` when rendering joins.
 
     Inner-builder columns are inferred the same way CTE infers them
-    (explicit ColumnProxy refs, or bare SELECT FROM T → all of T's
-    fields).  Pass `columns=[...]` explicitly when the inner SELECT
-    projects opaque expressions.
+    (attribute names of explicit ColumnProxy refs, or for a bare SELECT
+    the fields of T and of every JOINed source).  Pass `columns=[...]`
+    explicitly when the inner SELECT projects opaque expressions.
     """
 
 

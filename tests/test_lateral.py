@@ -35,7 +35,7 @@ class TestLateralRender:
         # The lateral subquery is inlined; outer SELECT references its
         # alias-prefixed column.
         assert "INNER JOIN LATERAL (" in sql
-        assert ") recent ON true" in sql
+        assert ") recent(message) ON true" in sql
         assert "recent.message" in sql
         # Inner correlation refs the outer table directly:
         assert "log_entries.account_id = accounts.id" in sql
@@ -81,7 +81,7 @@ class TestLateralRender:
         # parens) — consistent with how regular JOIN ... ON clauses render.
         assert "LEFT JOIN LATERAL (" in db.last_sql
         assert "ON accounts.id > $" in db.last_sql
-        assert ") r ON " in db.last_sql  # alias before ON, not `true`
+        assert ") r(message) ON " in db.last_sql  # alias before ON, not `true`
 
     async def test_param_numbering_monotonic_through_lateral(self):
         """Inner subquery params come BEFORE the outer SELECT's WHERE
