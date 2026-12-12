@@ -23,6 +23,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from .expression import FieldLike, TableSourceProtocol
+from .ident import quote_ident
 from .meta import _BUILD_LOCK, TableMeta
 from .predicate import _InfixOps
 
@@ -67,8 +68,9 @@ class ColumnProxy[FT](_InfixOps):
         # left side of the dot — which is what makes self-joins and
         # mutually-aliased queries work without ambiguous column refs.
         # The params list is accepted but not used: column references
-        # don't generate parameters.
-        return f"{self._table._sql_name}.{self._field.column_name}"
+        # don't generate parameters.  _sql_name arrives already quoted; the
+        # column is quoted here (#56) because column_name is stored raw.
+        return f"{self._table._sql_name}.{quote_ident(self._field.column_name)}"
 
 
 # WeakValueDictionary so that holding a TableProxy keeps both the proxy and
@@ -183,10 +185,12 @@ class TableProxy[T]:
 
     @property
     def _sql_name(self) -> str:
-        # The name that should appear before "." in column refs and after
-        # "AS" in FROM/JOIN clauses.  Aliased proxies prefer their alias;
-        # everything else falls back to the table name from TableMeta.
-        return self._alias if self._alias else self._meta.table_name
+        # The name that should appear before "." in column refs (and in FOR
+        # UPDATE OF).  Aliased proxies prefer their alias; everything else
+        # falls back to the quoted table name from TableMeta (#56), so the
+        # qualifier always matches what FROM/JOIN emitted.  Aliases are
+        # emitted as given in both places, which keeps them consistent.
+        return self._alias if self._alias else self._meta.sql_table
 
     def AS(self, alias: str) -> TableProxy[T]:  # noqa: N802
         """Return an aliased view of this proxy: `T.AS("a")` renders as

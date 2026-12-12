@@ -168,7 +168,8 @@ async def TRUNCATE(  # noqa: N802
     # db.execute() with the empty-params list the protocol requires.
     if not tables:
         raise ValueError("TRUNCATE requires at least one table")
-    names = ", ".join(t._meta.table_name for t in tables)
+    # Quoted form (#56): reserved-word or mixed-case @table names.
+    names = ", ".join(t._meta.sql_table for t in tables)
     sql = f"TRUNCATE TABLE {names}"
     if cascade:
         sql += " CASCADE"

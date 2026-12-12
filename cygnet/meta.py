@@ -24,6 +24,7 @@ from collections.abc import Callable, Sequence
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 from .annotations import DBKey, _Column, _ForeignKey, _PrimaryKey
+from .ident import quote_table_name
 
 
 def _unwrap_optional(t: type) -> type:
@@ -100,6 +101,9 @@ class FieldMeta:
     # without touching attr_name — executor.py uses attr_name for getattr()
     # and column_name for rendering.  Keeping them separate is what allows
     # Python-style identifiers to coexist with SQL reserved-word column names.
+    # column_name is stored raw; render sites quote it through
+    # ident.quote_ident (#56), since raw names are also compared against
+    # pg_attribute.attname and user-supplied column lists.
     attr_name: str
     column_name: str
     python_type: type
@@ -280,10 +284,20 @@ class TableMeta:
         # (42, int | None).  Read from the class's own __dict__ (#66.3):
         # getattr would walk the MRO and map an undecorated subclass, usually
         # with extra columns, onto its parent's table.
+        # "is None", not truthiness: a hand-set empty __cygnet_table__ must
+        # fail below rather than silently fall back to the default (#56).
+        override = target_cls.__dict__.get("__cygnet_table__")
         self.table_name: str = (
-            target_cls.__dict__.get("__cygnet_table__")
-            or target_cls.__name__.lower() + "s"
+            override if override is not None else target_cls.__name__.lower() + "s"
         )
+        # Rendered (quoted) form, computed once because every FROM / INSERT /
+        # UPDATE / DELETE / TRUNCATE reads it; table_name stays raw for the
+        # column_defaults cache key.  Also the validation point for names that
+        # bypassed @table (empty, pre-quoted).
+        try:
+            self.sql_table: str = quote_table_name(self.table_name)
+        except ValueError as e:
+            raise ValueError(f"{target_cls.__name__}: {e}") from None
         self._validate_foreign_keys()
         # Constructor strategy is decided once here, now that self.fields is
         # final — reused on every hydrated row.  See _make_row_builder.
@@ -369,7 +383,14 @@ class TableMeta:
                                 f"multiple ForeignKey annotations"
                             )
                         fk_meta = a
-                    elif isinstance(a, _Column) and a.name:
+                    elif isinstance(a, _Column) and a.name is not None:
+                        # Column() rejects "", but a directly built _Column("")
+                        # must not silently mean "no override" either (#56).
+                        if not a.name:
+                            raise ValueError(
+                                f"{self.cls.__name__}.{attr}: Column name "
+                                f"must not be empty"
+                            )
                         col_name = a.name
 
             if pk_meta is not None:
