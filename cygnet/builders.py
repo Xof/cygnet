@@ -15,8 +15,9 @@
 # owns the params list.  Awaiting the same builder twice re-renders and
 # re-executes the query.  The clause methods are order-independent: they
 # only mutate state (lists/fields) and the Executor emits SQL in a fixed
-# clause order (SELECT → FROM → JOIN → WHERE → GROUP BY → ORDER BY → LIMIT)
-# regardless of the call order in the fluent chain.
+# clause order (WITH → SELECT → FROM → JOIN → WHERE → GROUP BY → HAVING →
+# set ops → ORDER BY → LIMIT → OFFSET → FOR UPDATE/SHARE) regardless of the
+# call order in the fluent chain.
 #
 # Executor is imported at module scope: the dependency direction is
 # builders → executor (one-way), and executor never imports back into
@@ -260,10 +261,9 @@ class SelectBuilder(_Builder):
         # True` so the two can't be confused.  Mutually exclusive with
         # plain DISTINCT; the methods enforce that.
         self._distinct_on: tuple[SQLRenderable, ...] = ()
-        # CTEs prefixed onto the SELECT as `WITH name AS (…), …`.  Stored
-        # as Any to avoid an import cycle through cte.py; the executor
-        # reads ._name and ._builder via duck typing.
-        self._ctes: list[Any] = []
+        # CTEs prefixed onto the SELECT as `WITH name AS (…), …`.  Lateral
+        # is rejected by WITH(), so only CTE / RecursiveCTE land here.
+        self._ctes: list[CTE | RecursiveCTE] = []
         # Set-ops chained onto this SELECT: list of (keyword, other)
         # pairs where keyword is "UNION", "UNION ALL", "INTERSECT",
         # "INTERSECT ALL", "EXCEPT", or "EXCEPT ALL", and `other` is
@@ -424,7 +424,7 @@ class SelectBuilder(_Builder):
         # because ForeignKey is constrained to PK references at annotation
         # time — the simpler invariant lets _follow stay this short.
         target_proxy: TableProxy[Any] = TableProxy(field.foreign_key.target)
-        # FK validation in _introspect() guarantees the target has a PK.
+        # TableMeta._validate_foreign_keys guarantees the target has a PK.
         # An alias below shares the canonical proxy's meta, so this holds
         # for it too.
         target_pk = target_proxy._meta.pk

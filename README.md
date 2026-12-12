@@ -31,10 +31,11 @@ pip install 'cygnet-orm[asyncpg]'     # + reference asyncpg adapter
 ```
 
 Cygnet itself doesn't depend on a particular database driver: the `db`
-object is duck-typed (four methods — see [The db object](#the-db-object)
-below).  If you want the bundled `PsycopgDB` reference adapter, install
-the `[psycopg]` extra; otherwise the core install stays driver-free
-and you supply your own `execute` / `execute_one` / `stream` methods.
+object is duck-typed (two methods and two attributes, plus two optional
+methods — see [The db object](#the-db-object) below).  If you want the
+bundled `PsycopgDB` reference adapter, install the `[psycopg]` extra;
+otherwise the core install stays driver-free and you supply your own
+adapter (`execute` / `execute_one`, optionally `stream`).
 
 Requires Python 3.12+ and PostgreSQL 14+.
 
@@ -224,8 +225,16 @@ ids = await cygnet.INSERT(db).INTO(AccountTable).BULK_VALUES(accs)
 source = (
     cygnet.SELECT(db, AccountTable.name, AccountTable.email)
     .FROM(AccountTable)
-    .WHERE(AccountTable.created_at > cutoff)
+    .WHERE(AccountTable.id > 1000)
 )
+# Any model with matching columns can be the target.
+@dataclasses.dataclass
+class Archive:
+    id: Annotated[int, cygnet.DBKey]
+    name: str
+    email: str
+
+ArchiveTable = cygnet.Table(Archive)
 new_ids = await cygnet.INSERT(db).INTO(ArchiveTable).SELECT(source)
 ```
 
@@ -484,7 +493,10 @@ table), `FOLLOW` joins it under the alias `<table>_<fk column>`, so
 `FROM(NodeTable).FOLLOW(NodeTable.parent_id)` emits
 `INNER JOIN nodes AS nodes_parent_id`. To filter on the followed row, build
 the matching proxy: `parent = NodeTable.AS("nodes_parent_id")`, then
-`WHERE(parent.label == "root")`. A non-proxy argument to `FOLLOW`,
+`WHERE(parent.label == "root")`. When the generated alias needs quoting
+(for example a mixed-case table name, whose alias is `"Nodes_parent_id"`),
+`AS()` must be given the quoted form, exactly as it renders:
+`NodeTable.AS('"Nodes_parent_id"')`. A non-proxy argument to `FOLLOW`,
 `cygnet.follow` or `cygnet.follow_many` raises `TypeError`.
 
 `ForeignKey(target)` always references the target's primary key —
@@ -710,8 +722,23 @@ inspection.
 
 ### Functions and operators
 
+The snippets from here through the full-text and DISTINCT examples use `T`
+for "any table proxy that has the columns shown"; the other examples use the
+models defined above (`AccountTable`, `LogTable`) or the small models they
+define in place.
+
 ```python
 import cygnet.functions as f
+from datetime import datetime
+from decimal import Decimal
+
+@dataclasses.dataclass
+class Order:
+    id: Annotated[int, cygnet.DBKey]
+    amount: Decimal
+    created_at: datetime
+
+OrderTable = cygnet.Table(Order)
 
 # Aggregates
 total = await cygnet.SELECT(db, f.count(), f.sum(OrderTable.amount)).FROM(OrderTable)
@@ -781,10 +808,11 @@ import cygnet.fts as fts
 # Arrays — @>, <@, &&, ANY/ALL, length
 .WHERE(arr.contains(T.tags, ["python", "sql"]))
 .WHERE(arr.overlaps(T.tags, ["python", "go"]))
-.WHERE(T.id == arr.any(other.allowed_ids))      # T.id = ANY(...)
+.WHERE(T.id == arr.any([1, 2, 3]))               # T.id = ANY($1)
 .WHERE(arr.length(T.items) > 0)
 
 # Full-text — to_tsvector / web_query / matches / rank
+user_input = "fast database"   # untrusted search text; web_query parses it safely
 .WHERE(fts.matches(
     fts.to_tsvector(T.body),
     fts.web_query(user_input)
@@ -879,6 +907,16 @@ instead of letting PostgreSQL silently turn it into a `ROLLBACK`.
 
 ```python
 import cygnet.functions as f
+from decimal import Decimal
+
+@dataclasses.dataclass
+class Employee:
+    id: Annotated[int, cygnet.DBKey]
+    name: str
+    dept: str
+    salary: Decimal
+
+EmployeeTable = cygnet.Table(Employee)
 
 # `row_number() OVER (PARTITION BY dept ORDER BY salary DESC)`
 rn = f.row_number().OVER(
@@ -899,8 +937,8 @@ avg_salary = f.avg(EmployeeTable.salary).OVER(
 prev = f.lag(EmployeeTable.salary, 1).OVER(order_by=[EmployeeTable.id])
 
 # Frames are passed as raw SQL strings (interpolated verbatim — trusted)
-running_sum = f.sum(T.amount).OVER(
-    order_by=[T.id],
+running_sum = f.sum(EmployeeTable.salary).OVER(
+    order_by=[EmployeeTable.id],
     frame="ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
 )
 ```
@@ -918,7 +956,7 @@ active = cygnet.cte(
     "active",
     cygnet.SELECT(db, AccountTable.id, AccountTable.name)
         .FROM(AccountTable)
-        .WHERE(AccountTable.status == "active"),
+        .WHERE(AccountTable.id > 100),
 )
 results = await (
     cygnet.SELECT(db, active.name, LogTable.message)
@@ -1098,8 +1136,8 @@ statement in an implicit transaction, so writes outside
 later), which sends Cygnet's `$N` placeholders to the server unchanged, so
 `%` operators and `$1` inside literals need no escaping. (A
 `cursor_factory` set on the connection is not used.) It implements all
-four protocol methods (including `stream()` via libpq single-row mode),
-and tracks `_in_transaction` for `cygnet.transaction()`.
+the required members and both optional methods (including `stream()` via
+libpq single-row mode), and tracks `_in_transaction` for `cygnet.transaction()`.
 
 Importing `cygnet.psycopg_db` without the extra installed raises a
 clear `ImportError` pointing at the install command — Cygnet's core
@@ -1290,12 +1328,12 @@ after a fresh repo, expired retention, etc.).
 `bench/comparison/test_comparison.py` runs the same operations
 against the same PG schema through five columns: Cygnet and
 SQLAlchemy 2 (async session) each on **both** psycopg and asyncpg,
-plus Django (sync ORM). Five operation classes × five columns =
-twenty-five side-by-side benchmarks — isolating two axes at once, ORM
+plus Django (sync ORM). Six operations (bulk INSERT at two batch sizes) ×
+five columns = thirty side-by-side benchmarks — isolating two axes at once, ORM
 overhead (Cygnet vs SA vs Django) and driver overhead (psycopg vs
 asyncpg) within an ORM. The operations: SELECT-by-PK, SELECT-all-100,
 a 1000-row JOIN (Cygnet `FOLLOW` / SQLAlchemy join / Django
-`select_related`), INSERT one, and bulk INSERT 50.
+`select_related`), INSERT one, and bulk INSERT of 50 and of 1000 rows.
 
 Each ORM is benchmarked in its idiomatic mode — Cygnet and SA in
 async, Django in sync — so the numbers reflect what real applications
@@ -1334,13 +1372,14 @@ fastest." A thin SQL builder *should* sit close to the driver — there's
 little between your call and the wire. Cygnet (on either driver) is
 fastest-or-tied on every row. Two results stand out at scale. On the
 **1000-row bulk INSERT**, Cygnet/asyncpg's single multi-row `VALUES`
-statement is ~2× faster than Django's `bulk_create` and ~3× faster than
-SQLAlchemy's unit-of-work — the gap *widens* with batch size, because a
+statement is ~2× faster than Django's `bulk_create` and ~2.5× faster than
+SQLAlchemy's unit-of-work on asyncpg (~3× on psycopg) — the gap *widens* with batch size, because a
 per-object ORM pays per object while Cygnet emits one statement. And a
 **driver crossover**: psycopg and asyncpg are neck-and-neck on small
 ops, but at 1000 rows Cygnet/asyncpg pulls ~1.8× ahead of
-Cygnet/psycopg, because psycopg's `$N`→`%s` placeholder translation is a
-regex pass over the (now large) SQL string. The caveats matter as much
+Cygnet/psycopg on the bulk INSERT. These figures predate the move to
+psycopg's `AsyncRawCursor` and were not re-measured, so no cause is claimed
+for the gap here. The caveats matter as much
 as the numbers:
 
 - **The single-row read and 50-row bulk rows are the noisy ones.** Their
@@ -1377,7 +1416,7 @@ as the numbers:
   session/UoW idiom, not raw statement cost.
 - **The driver axis (asyncpg vs psycopg) crosses over by result-set
   shape.** Within Cygnet, asyncpg wins on writes and single-row reads,
-  is roughly flat at 100 rows, and is a touch *slower* on the 1000-row
+  is roughly flat at 100 rows, and is about 1.5× *slower* on the 1000-row
   JOIN. That crossover is the asyncpg adapter's Approach A: it converts
   each asyncpg `Record` to a tuple at the boundary (keeping hydration
   on Cygnet's fast positional path), a fixed per-row cost that only

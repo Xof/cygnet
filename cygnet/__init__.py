@@ -321,7 +321,7 @@ async def follow(db: DBAdapter, obj: Any, fk_column: Any) -> Any:
         return None
 
     target_proxy: TableProxy[Any] = TableProxy(field.foreign_key.target)
-    # FK validation in _introspect() guarantees the target has a PK.
+    # TableMeta._validate_foreign_keys guarantees the target has a PK.
     assert target_proxy._meta.pk is not None
     target_pk = target_proxy._meta.pk
     return await get(db, target_proxy, **{target_pk.attr_name: fk_value})
@@ -374,7 +374,7 @@ async def follow_many(db: DBAdapter, objs: Sequence[Any], fk_column: Any) -> lis
         return [None] * len(objs)
 
     target_proxy: TableProxy[Any] = TableProxy(field.foreign_key.target)
-    # FK validation in _introspect() guarantees the target has a PK.
+    # TableMeta._validate_foreign_keys guarantees the target has a PK.
     target_pk = target_proxy._meta.pk
     assert target_pk is not None
     pk_col = getattr(target_proxy, target_pk.attr_name)

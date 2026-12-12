@@ -32,7 +32,7 @@ except ImportError as e:  # pragma: no cover — exercised via install matrix
         "cygnet.asyncpg_db requires asyncpg. Install the optional extra:\n"
         "    pip install 'cygnet-orm[asyncpg]'\n"
         "or bring your own adapter — Cygnet's db protocol is duck-typed "
-        "(see the docstring on AsyncpgDB for the required methods)."
+        "(see cygnet.DBAdapter for the required members)."
     ) from e
 
 

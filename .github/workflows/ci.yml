@@ -351,7 +351,7 @@ jobs:
           fi
 
       # ── Branch runs only: pull main's last bench artifact and diff ─────
-      # When the run was dispatched on a ref other than main, fetch the most
+      # When the run was dispatched on a ref other than main, fetch the
       # newest unexpired main-branch bench-results artifact and emit a
       # per-benchmark delta against the current run.  (This was keyed on the
       # pull_request event before CI became dispatch-only; the ref test is
