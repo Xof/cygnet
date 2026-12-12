@@ -340,7 +340,20 @@ class TableMeta:
             fk_meta = fm.foreign_key
             if fk_meta is None:
                 continue
-            target_meta = TableMeta(fk_meta.target)
+            # Reject a non-class target HERE, before TableMeta() sees it:
+            # __new__ would cache a half-built entry for it and __init__ reads
+            # target_cls.__name__ (for the default table name) ahead of its own
+            # evicting try/except, so `int | None` or `42` would escape as an
+            # AttributeError and leak that entry.  Raising here keeps the bad
+            # target out of TableMeta entirely, and the error is evicted with
+            # this model by the caller's try/except.
+            target = fk_meta.target
+            if not (isinstance(target, type) and dataclasses.is_dataclass(target)):
+                raise TypeError(
+                    f"{self.cls.__name__}.{fm.attr_name}: foreign key target "
+                    f"{_type_name(target)} is not a dataclass"
+                )
+            target_meta = TableMeta(target)
             if target_meta.pk is None:
                 raise TypeError(
                     f"{self.cls.__name__}.{fm.attr_name}: foreign key target "

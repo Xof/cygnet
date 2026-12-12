@@ -196,6 +196,21 @@ class _NoPK:
     name: str
 
 
+# Non-class FK targets (#31).  Module-level because annotations are strings
+# (`from __future__ import annotations`), so ForeignKey(...) is evaluated
+# against module globals at introspection time.
+@dataclasses.dataclass
+class _UnionTargetChild:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int, cygnet.ForeignKey(int | None)]
+
+
+@dataclasses.dataclass
+class _InstanceTargetChild:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int, cygnet.ForeignKey(42)]
+
+
 class TestForeignKey:
     def test_fk_recognised(self):
         meta = TableMeta(_FKChild)
@@ -229,6 +244,49 @@ class TestForeignKey:
                 parent_id: Annotated[int, cygnet.ForeignKey(_NotADataclass)]
 
             TableMeta(BadChild)
+
+    def test_fk_target_plain_class_names_field_and_leaves_no_cache_entry(self):
+        # A class that is not a dataclass was already rejected downstream, by
+        # the target's own introspection; this pins that it is now rejected at
+        # the call site instead — with the model and field in the message and
+        # no cache entry for either side.
+        from cygnet.meta import _cache
+
+        @dataclasses.dataclass
+        class BadChild2:
+            id: Annotated[int, DBKey]
+            parent_id: Annotated[int, cygnet.ForeignKey(_NotADataclass)]
+
+        with pytest.raises(TypeError) as exc:
+            TableMeta(BadChild2)
+        assert (
+            "BadChild2.parent_id: foreign key target _NotADataclass is not a dataclass"
+            in str(exc.value)
+        )
+        assert BadChild2 not in _cache
+        assert _NotADataclass not in _cache
+
+    @pytest.mark.parametrize(
+        ("model", "target", "rendered"),
+        [
+            (_UnionTargetChild, int | None, "int | None"),
+            (_InstanceTargetChild, 42, "42"),
+        ],
+        ids=["union", "instance"],
+    )
+    def test_fk_target_not_a_class_raises_typeerror(self, model, target, rendered):
+        # A non-class target has no __name__; it must surface as the
+        # model/field-naming TypeError, not an AttributeError, and neither the
+        # referencing model nor the bad target may be left in the cache.
+        from cygnet.meta import _cache
+
+        with pytest.raises(TypeError) as exc:
+            TableMeta(model)
+        msg = str(exc.value)
+        assert f"{model.__name__}.parent_id" in msg
+        assert f"foreign key target {rendered} is not a dataclass" in msg
+        assert model not in _cache
+        assert target not in _cache
 
     def test_fk_target_no_pk_raises(self):
         with pytest.raises(TypeError, match="no primary key"):
