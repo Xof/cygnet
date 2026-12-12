@@ -97,7 +97,7 @@ class TestUpdateExpressions:
             .SET(CounterTable, n=(CounterTable.n + 1) * 2)
             .WHERE(CounterTable.id == 1)
         )
-        assert "SET n = counters.n + $1 * $2" in db.last_sql
+        assert "SET n = (counters.n + $1) * $2" in db.last_sql
         assert db.last_params == [1, 2, 1]
 
 

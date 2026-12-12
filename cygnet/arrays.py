@@ -4,8 +4,10 @@
 # (built on cygnet.fn).  ANY/ALL deserve special mention: they're not
 # standalone predicates — they appear on the right side of a comparison,
 # as in `value = ANY(arr_col)`.  The any() / all() helpers below return
-# FunctionCall expressions; pair them with `==` / `!=` / etc. or wrap
-# with cygnet.op for non-standard comparisons.
+# FunctionCall expressions; pair them with a comparison or wrap with
+# cygnet.op for non-standard comparisons.  Membership: `x == arr.any(a)`
+# is IN, and NOT IN is `x != arr.all(a)` — not `x != arr.any(a)`, which is
+# true whenever the array holds any value other than x.
 #
 # Index notes: @>, <@, and && are accelerated by GIN indexes on the
 # array column.  `=` and ordering operators use btree on the array as a
@@ -60,8 +62,12 @@ def any(col: Any) -> FunctionCall:  # noqa: A001 — shadows builtin intentional
 
     Example: `WHERE T.id = arr.any(other_col)` renders as
     `T.id = ANY(other_col)`.  Returns a FunctionCall, not a Predicate;
-    pair with `==`, `!=`, or another comparison to produce a WHERE-able
-    expression.
+    pair with a comparison to produce a WHERE-able expression.
+
+    `T.id == arr.any(xs)` corresponds to IN.  For NOT IN use
+    `T.id != arr.all(xs)`: `T.id != arr.any(xs)` is true whenever xs holds
+    any value other than T.id, i.e. for almost every row.  As with NOT IN,
+    a NULL element makes `!= ALL` yield NULL rather than true.
     """
     return fn("ANY")(col)
 

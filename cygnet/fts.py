@@ -13,8 +13,16 @@
 # index) is the typical accelerator for @@.  GIST works too but is
 # generally slower for static documents.  For the index to be usable the
 # expression in the WHERE clause must match the indexed expression
-# exactly — same config string, same column.  Storing a generated
-# tsvector column is the most reliable path when search is hot.
+# exactly — same config, same column.  The helpers therefore inline the
+# config as a constant `'english'::regconfig` rather than binding it as $N
+# (#70.6): under a generic plan (asyncpg always prepares; psycopg prepares
+# after a few executions) `to_tsvector($1, body)` is not known to equal the
+# indexed expression and the planner falls back to a sequential scan.
+# Because the text is inlined, a string config must be an unquoted
+# identifier or schema.identifier (an allow-list, which covers every
+# built-in config); a SQL expression (e.g. a regconfig column) passes
+# through unchanged.  Storing a generated tsvector column is the most
+# reliable path when search is hot.
 #
 # Immutability gotcha: to_tsvector(text) (one-arg form) uses the session
 # `default_text_search_config` GUC and is therefore STABLE, not
@@ -34,10 +42,35 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .expression import FunctionCall, fn, op
-from .predicate import Predicate
+from .predicate import Literal, Predicate
+
+# identifier or schema.identifier, unquoted.  The match is the whole safety
+# argument for inlining: no quote, backslash, whitespace, `$`-placeholder or
+# `%` can reach the SQL text through it.
+_CONFIG_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?")
+
+
+def _config(config: Any) -> Any:
+    """Return the regconfig argument for a helper (see the header on why it
+    is inlined).  Renderables are passed through for per-row configs."""
+    if hasattr(config, "render_sql"):
+        return config
+    if not isinstance(config, str):
+        raise TypeError(
+            f"fts config must be a config name or SQL expression, "
+            f"got {type(config).__name__}"
+        )
+    if not _CONFIG_NAME.fullmatch(config):
+        raise ValueError(
+            f"fts config {config!r} is not a plain text-search config name "
+            f"(identifier or schema.identifier); pass a SQL expression for "
+            f"anything else"
+        )
+    return Literal(sql=f"'{config}'::regconfig")
 
 
 def matches(vector: Any, query: Any) -> Predicate:
@@ -55,7 +88,7 @@ def to_tsvector(text: Any, config: str = "english") -> FunctionCall:
     The config (default "english") controls stemming, stop words, and
     locale rules.  Pass a regconfig name like "simple" or "spanish".
     """
-    return fn("to_tsvector")(config, text)
+    return fn("to_tsvector")(_config(config), text)
 
 
 def to_tsquery(text: Any, config: str = "english") -> FunctionCall:
@@ -66,17 +99,17 @@ def to_tsquery(text: Any, config: str = "english") -> FunctionCall:
     web_query) which accept natural language and don't raise on
     syntactically odd input.
     """
-    return fn("to_tsquery")(config, text)
+    return fn("to_tsquery")(_config(config), text)
 
 
 def plain_query(text: Any, config: str = "english") -> FunctionCall:
     """`plainto_tsquery(config, text)` — split text on whitespace, AND together."""
-    return fn("plainto_tsquery")(config, text)
+    return fn("plainto_tsquery")(_config(config), text)
 
 
 def phrase_query(text: Any, config: str = "english") -> FunctionCall:
     """`phraseto_tsquery(config, text)` — like plain_query, but words must be adjacent."""  # noqa: E501
-    return fn("phraseto_tsquery")(config, text)
+    return fn("phraseto_tsquery")(_config(config), text)
 
 
 # Choosing among to_tsquery / plain_query / phrase_query / web_query:
@@ -92,7 +125,7 @@ def web_query(text: Any, config: str = "english") -> FunctionCall:
     most user-input-friendly variant; it never raises on malformed
     input, instead degrading gracefully.  Use for search boxes.
     """
-    return fn("websearch_to_tsquery")(config, text)
+    return fn("websearch_to_tsquery")(_config(config), text)
 
 
 def rank(vector: Any, query: Any) -> FunctionCall:
@@ -122,4 +155,4 @@ def headline(document: Any, query: Any, config: str = "english") -> FunctionCall
     custom options string via cygnet.lit if you need MaxWords / MinWords
     / StartSel / StopSel control.
     """
-    return fn("ts_headline")(config, document, query)
+    return fn("ts_headline")(_config(config), document, query)

@@ -139,3 +139,40 @@ def _capture_db() -> object:
     from tests.conftest import FakeDB
 
     return FakeDB()
+
+
+class TestCurrentTimestamp:
+    """#70.2: current_timestamp is an SQL value keyword, not a function, so
+    `current_timestamp()` is a syntax error in PostgreSQL."""
+
+    def test_renders_bare_keyword(self):
+        params: list = []
+        assert f.current_timestamp().render_sql(params) == "current_timestamp"
+        assert params == []
+
+    def test_precision_is_inlined(self):
+        # The grammar needs an integer literal here; a $N would not parse.
+        params: list = []
+        assert f.current_timestamp(3).render_sql(params) == "current_timestamp(3)"
+        assert params == []
+
+    def test_precision_must_be_int(self):
+        import pytest
+
+        for bad in ("3", 1.5, True):
+            with pytest.raises(TypeError):
+                f.current_timestamp(bad)  # type: ignore[arg-type]
+
+    def test_precision_must_be_non_negative(self):
+        import pytest
+
+        with pytest.raises(ValueError):
+            f.current_timestamp(-1)
+
+    def test_composes_like_a_function_call(self):
+        params: list = []
+        sql = (AccountTable.id < f.current_timestamp()).render_sql(params)
+        assert sql == "accounts.id < current_timestamp"
+        params = []
+        sql = (f.current_timestamp() - AccountTable.id).render_sql(params)
+        assert sql == "current_timestamp - accounts.id"

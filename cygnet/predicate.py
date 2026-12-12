@@ -17,6 +17,22 @@
 # equivalent forms (one chained .WHERE() per term vs. one .WHERE() with
 # & between terms) render to subtly different — but functionally identical —
 # SQL.
+#
+# Grouping scope (#55): Cygnet preserves the Python expression tree's
+# grouping by parenthesising every compound child node (Predicate, PrefixOp,
+# SuffixOp, EXISTS — the classes carrying `_sql_compound = True`) wherever it
+# appears as an operand.  Atomic nodes (columns, function calls, window
+# expressions), the self-parenthesising RowValue / SelectBuilder, and bound
+# parameters are emitted bare.  Cygnet does not model PostgreSQL operator
+# precedence.  `lit()` text is inserted verbatim and never wrapped: a Literal
+# containing operators is the caller's to parenthesise (e.g. `lit("(a + b)")`).
+# Multi-keyword operators spelled by nesting `op()` calls are out of scope,
+# because the inner node is now a parenthesised operand: `op(x, "BETWEEN",
+# op(lo, "AND", hi))` (write `(x >= lo) & (x <= hi)`), `op(op(x, "LIKE", p),
+# "ESCAPE", e)` (put the pattern and its ESCAPE clause in one `lit()`), and
+# keyword prefixes on the right of a comparison such as `op(x, "=",
+# op("ANY", arr))` (use `cygnet.arrays.any(arr)` / `.all(arr)`, which are
+# function-call nodes and stay bare).
 
 from __future__ import annotations
 
@@ -34,7 +50,8 @@ if TYPE_CHECKING:
 class _InfixOps:
     """Shared comparison + arithmetic operator menu for the SQL-expression
     types (``ColumnProxy``, ``Predicate``, ``FunctionCall``,
-    ``WindowExpression``).  Each operator builds a ``Predicate`` AST node
+    ``WindowExpression``, ``RowValue``, ``PrefixOp``, ``SuffixOp``,
+    ``_Exists``).  Each operator builds a ``Predicate`` AST node
     instead of evaluating to a Python value — the trick that lets
     ``T.col == val`` read like SQL.
 
@@ -112,6 +129,13 @@ class _InfixOps:
 
 @dataclass(eq=False)
 class Predicate(_InfixOps):
+    # Marks node types whose rendering is an operator expression, so a parent
+    # must parenthesise them as operands (see the grouping scope in the file
+    # header).  A class attribute rather than an isinstance list: this module
+    # cannot import expression.py at load time, and the duck-typed flag
+    # mirrors Literal._renders_own_direction.
+    _sql_compound = True
+
     # `left` and `right` are deliberately typed as Any because they are
     # heterogeneous: either SQLRenderable objects (ColumnProxy, Literal,
     # nested Predicate, PrefixOp, SuffixOp) that render themselves, or
@@ -171,12 +195,13 @@ class Predicate(_InfixOps):
         # appear in the final SQL — otherwise $N indexes won't align with
         # the values in params.  executor.py relies on this when stitching
         # SELECT list + WHERE + GROUP BY + ORDER BY together.
-        # Logical connectives (AND/OR) wrap their children in parens to
-        # preserve grouping.  Comparison operators don't — the operands
-        # are either column refs or $N placeholders, which need no parens.
+        # Logical connectives (AND/OR) wrap every child in parens, as they
+        # always have; a plain Python value there binds as $N (#70.4), which
+        # PostgreSQL types as boolean.  Every other operator wraps only
+        # compound children (_render_child), so atomic operands stay bare.
         if self.op in ("AND", "OR"):
-            left_sql = f"({self.left.render_sql(params)})"
-            right_sql = f"({self.right.render_sql(params)})"
+            left_sql = f"({self._render_operand(self.left, params)})"
+            right_sql = f"({self._render_operand(self.right, params)})"
         else:
             # NULL-safety for the (in)equality operators (B6 / OQ7, 2026-06-21).
             # SQL has no value-equality with NULL: `x = NULL` / `x != NULL` are
@@ -201,9 +226,9 @@ class Predicate(_InfixOps):
                 and hasattr(self.left, "render_sql")
             ):
                 keyword = "IS NULL" if self.op == "=" else "IS NOT NULL"
-                return f"{self.left.render_sql(params)} {keyword}"
-            left_sql = self._render_operand(self.left, params)
-            right_sql = self._render_operand(self.right, params)
+                return f"{self._render_child(self.left, params)} {keyword}"
+            left_sql = self._render_child(self.left, params)
+            right_sql = self._render_child(self.right, params)
 
         return f"{left_sql} {self.op} {right_sql}"
 
@@ -224,6 +249,19 @@ class Predicate(_InfixOps):
             return result
         params.append(value)
         return f"${len(params)}"
+
+    @staticmethod
+    def _render_child(value: Any, params: list[Any]) -> str:
+        # An operand of an operator: compound nodes are parenthesised so
+        # PostgreSQL's precedence cannot regroup them (#55).  Everything
+        # else — including SelectBuilder and RowValue, which parenthesise
+        # themselves, and Literal, whose text is verbatim by contract — is
+        # left alone: an extra pair of parens around a subquery or row would
+        # change `IN (SELECT …)` / `IN (a, b)` into a one-element list.
+        sql = Predicate._render_operand(value, params)
+        if getattr(value, "_sql_compound", False):
+            return f"({sql})"
+        return sql
 
 
 class _All:
