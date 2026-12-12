@@ -6,6 +6,16 @@
 
 from __future__ import annotations
 
+import abc
+import ast
+import dataclasses
+import enum
+import sys
+import types
+from typing import Annotated
+
+import cygnet
+from cygnet.annotations import DBKey
 from cygnet.stubs import generate
 
 
@@ -93,3 +103,68 @@ class TestGenerate:
         # for these fields.
         assert "tags: ColumnProxy[list]" not in out
         assert "metadata: ColumnProxy[dict]" not in out
+
+
+# --- Column types whose class has a custom metaclass (issue #32) ---------
+#
+# Module-level so `from __future__ import annotations` strings resolve, and
+# so __qualname__ carries no "<locals>" segment.  Each model reaches generate()
+# through a throwaway module registered in sys.modules, which keeps the shared
+# tests.conftest fixture (and the expected output of the tests above) untouched.
+
+
+class _Status(enum.Enum):
+    ACTIVE = "active"
+
+
+class _Shape(abc.ABC):
+    pass
+
+
+class _Outer:
+    class Inner:
+        pass
+
+
+@dataclasses.dataclass
+class _Widget:
+    id: Annotated[int, DBKey]
+    status: _Status
+    shape: _Shape
+    inner: _Outer.Inner
+    plain: _Outer
+    maybe: int | None
+    tags: list[str]
+
+
+def _generate_for(monkeypatch, model) -> str:
+    mod = types.ModuleType("_stubs_fixture")
+    mod.WidgetTable = cygnet.Table(model)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_stubs_fixture", mod)
+    return generate("_stubs_fixture")
+
+
+class TestMetaclassColumnTypes:
+    def test_enum_and_abc_columns_render_bare_names(self, monkeypatch):
+        """EnumMeta / ABCMeta classes fail `type(t) is type`; they used to fall
+        through to str(), emitting `<enum '...'>` / `<class '...'>`, which is
+        not Python."""
+        out = _generate_for(monkeypatch, _Widget)
+        assert "        status: ColumnProxy[_Status]" in out
+        assert "        shape: ColumnProxy[_Shape]" in out
+        assert "<enum" not in out
+        assert "<class" not in out
+
+    def test_generated_stub_parses(self, monkeypatch):
+        out = _generate_for(monkeypatch, _Widget)
+        ast.parse(out)
+
+    def test_nested_class_is_addressable_by_qualname(self, monkeypatch):
+        out = _generate_for(monkeypatch, _Widget)
+        assert "        inner: ColumnProxy[_Outer.Inner]" in out
+
+    def test_plain_union_and_generic_rendering_unchanged(self, monkeypatch):
+        out = _generate_for(monkeypatch, _Widget)
+        assert "        plain: ColumnProxy[_Outer]" in out
+        assert "        maybe: ColumnProxy[int | None]" in out
+        assert "        tags: ColumnProxy[list[str]]" in out

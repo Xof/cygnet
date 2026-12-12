@@ -126,19 +126,30 @@ def generate(module_path: str) -> str:
 def _format_type(t: Any) -> str:
     """Render a Python type in stub-friendly form.
 
-    Plain classes use __name__ (`int`, `str`, `MyClass`); union /
+    Classes use __qualname__ (`int`, `MyClass`, `Outer.Inner`); union /
     parameterised generic types fall through to str() which gives
     `int | None`, `list[str]`, etc.
+
+    This output is pasted into user source, so it must parse; the class
+    name is emitted bare and the user is expected to have it in scope in
+    the module the snippet is pasted into.
     """
-    # `type(t) is type` is the precise discriminator between bare
-    # classes and parameterised forms.  A naive `getattr(t, "__name__")`
-    # check is wrong: PEP 585 generics like `list[str]` still carry
-    # `__name__` on their origin class (`'list'`), so the readable
-    # `str(t)` fallback never fires and the parameters silently vanish.
-    # `type(list[str])` is `types.GenericAlias`, `type(int | None)` is
-    # `types.UnionType`, neither is `type` — both correctly fall through.
-    if type(t) is type:
-        return t.__name__
+    # `isinstance(t, type)` is true for every class regardless of
+    # metaclass (Enum, ABC, Protocol), which is what matters: str() of
+    # such a class is `<enum 'Colour'>`, a SyntaxError in the stub.  It
+    # is false for `list[str]` (`types.GenericAlias`) and `int | None`
+    # (`types.UnionType`) on our >=3.12 floor -- older versions answered
+    # True for GenericAlias -- so those still reach str().
+    #
+    # A naive `getattr(t, "__name__")` check is wrong instead: PEP 585
+    # generics like `list[str]` carry `__name__` on their origin class
+    # (`'list'`), so the parameters would silently vanish.
+    #
+    # __qualname__ rather than __name__ so a nested class is addressable
+    # as written in the user's source.  Classes defined inside a function
+    # (`<locals>` in the qualname) have no valid spelling either way.
+    if isinstance(t, type):
+        return t.__qualname__
     return str(t)
 
 

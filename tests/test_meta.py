@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import abc
 import dataclasses
+import enum
 from typing import Annotated, Optional
 
 import pytest
@@ -209,6 +211,28 @@ class _UnionTargetChild:
 class _InstanceTargetChild:
     id: Annotated[int, DBKey]
     parent_id: Annotated[int, cygnet.ForeignKey(42)]
+
+
+# Metaclass'd FK targets (#32): an Enum / ABC class is a class but not a
+# dataclass, and its metaclass is not exactly `type`.
+class _FKEnum(enum.Enum):
+    A = 1
+
+
+class _FKAbstract(abc.ABC):
+    pass
+
+
+@dataclasses.dataclass
+class _EnumTargetChild:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int, cygnet.ForeignKey(_FKEnum)]
+
+
+@dataclasses.dataclass
+class _AbcTargetChild:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int, cygnet.ForeignKey(_FKAbstract)]
 
 
 class TestForeignKey:
@@ -455,6 +479,28 @@ class TestForeignKey:
         assert "Child.parent_id" in msg
         # The union renders in full rather than collapsing to a bare name.
         assert "int | str" in msg
+
+    def test_type_name_renders_metaclass_classes_by_name(self):
+        """Enum / ABC classes have a metaclass other than `type`, so a
+        `type(t) is type` discriminator sent them to str() and the message
+        read `<enum 'E'>`.  __name__ (not __qualname__) is deliberate here:
+        the other messages in meta.py use cls.__name__."""
+        from cygnet.meta import _type_name
+
+        assert _type_name(_FKEnum) == "_FKEnum"
+        assert _type_name(_FKAbstract) == "_FKAbstract"
+        assert _type_name(int | None) == "int | None"
+        assert _type_name(list[str]) == "list[str]"
+
+    @pytest.mark.parametrize(
+        ("model", "target"),
+        [(_EnumTargetChild, "_FKEnum"), (_AbcTargetChild, "_FKAbstract")],
+        ids=["enum", "abc"],
+    )
+    def test_fk_metaclass_target_named_in_error(self, model, target):
+        with pytest.raises(TypeError) as exc:
+            TableMeta(model)
+        assert f"foreign key target {target} is not a dataclass" in str(exc.value)
 
     def test_foreign_keys_property(self):
         meta = TableMeta(_FKChild)
