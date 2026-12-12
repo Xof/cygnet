@@ -72,11 +72,10 @@ class TestTableMeta:
     def test_failed_introspection_evicts_cache(self):
         """S26: a class that raises during _introspect must not leave a
         half-built TableMeta entry in the cache.  Otherwise a subsequent
-        TableMeta(cls) lookup short-circuits through __new__'s cache
-        hit, runs __init__ again (no _initialised guard), and re-fails
-        with the same error — but anybody poking the cache directly
-        would see a "fully-constructed" empty-fields TableMeta that
-        wasn't fully constructed at all.
+        TableMeta(cls) lookup would find a not-ready entry and, under the
+        build lock, take it for this thread's own in-progress build — and
+        anybody poking the cache directly would see an empty-fields
+        TableMeta that wasn't fully constructed at all.
         """
         from cygnet.meta import _cache
 
@@ -623,8 +622,8 @@ class _BadSelfFK:
 class TestSelfReferentialFK:
     """B9: self- and mutually-referential FK models must introspect without
     recursing.  Previously `TableMeta.__new__` cached the half-built instance
-    and the reentrant `TableMeta(target)` lookup re-entered `__init__` (the
-    `_initialised` guard is set only after introspection), recursing forever."""
+    and the reentrant `TableMeta(target)` lookup re-entered `__init__` (its
+    guard flag was set only after introspection), recursing forever."""
 
     def test_self_referential_fk_introspects(self):
         meta = TableMeta(_TreeNode)
@@ -645,10 +644,94 @@ class TestSelfReferentialFK:
 
     def test_self_fk_type_mismatch_raises_and_evicts(self):
         """B9 + S26: a self-referential FK that fails pass-2 type validation
-        (after _initialised is set) must still raise AND leave no half-built
+        (after pass 1 completes) must still raise AND leave no half-built
         entry in the cache."""
         from cygnet.meta import _cache
 
         with pytest.raises(TypeError, match="type mismatch"):
             TableMeta(_BadSelfFK)
         assert _BadSelfFK not in _cache
+
+
+class TestFieldNameCollisions:
+    """#66.2: a field whose name is one of TableProxy's own attributes would be
+    overwritten by (or would overwrite) the column-proxy stamping."""
+
+    @pytest.mark.parametrize("name", ["_meta", "_alias", "_ready", "_sql_name", "AS"])
+    def test_reserved_field_name_rejected(self, name):
+        from cygnet.proxy import _proxy_cache
+
+        model = dataclasses.make_dataclass(
+            "Clash", [("id", Annotated[int, DBKey]), (name, str)]
+        )
+        with pytest.raises(ValueError, match=rf"Clash\.{name}: field name collides"):
+            cygnet.Table(model)
+        assert model not in _proxy_cache
+
+    def test_ordinary_underscore_field_allowed(self):
+        @dataclasses.dataclass
+        class Fine:
+            id: Annotated[int, DBKey]
+            _private: str
+
+        assert cygnet.Table(Fine)._private.render_sql([]) == "fines._private"
+
+    def test_metaclass_only_name_allowed(self):
+        # type.mro is visible on the class object but not on instances, so a
+        # column named "mro" shadows nothing on the proxy.
+        @dataclasses.dataclass
+        class Meta2:
+            id: Annotated[int, DBKey]
+            mro: str
+
+        assert cygnet.Table(Meta2).mro.render_sql([]) == "meta2s.mro"
+
+    def test_dunder_from_object_rejected(self):
+        # Inherited class attributes count too (object.__init__ here).
+        from cygnet.proxy import TableProxy, check_reserved_names
+
+        with pytest.raises(ValueError, match=r"M\.__init__: field name collides"):
+            check_reserved_names("M", ["__init__"], TableProxy, frozenset())
+
+
+class TestTableNameInheritance:
+    """#66.3: @table names one class, not its subclasses."""
+
+    def test_undecorated_subclass_uses_its_own_default_name(self):
+        @cygnet.table("parents")
+        @dataclasses.dataclass
+        class Parent:
+            id: Annotated[int, DBKey]
+
+        @dataclasses.dataclass
+        class Kid(Parent):
+            extra: str = ""
+
+        assert TableMeta(Parent).table_name == "parents"
+        assert TableMeta(Kid).table_name == "kids"
+
+    def test_decorated_subclass_uses_its_own_name(self):
+        @cygnet.table("parents")
+        @dataclasses.dataclass
+        class Parent:
+            id: Annotated[int, DBKey]
+
+        @cygnet.table("kids_tbl")
+        @dataclasses.dataclass
+        class Kid(Parent):
+            extra: str = ""
+
+        assert TableMeta(Kid).table_name == "kids_tbl"
+
+    @pytest.mark.parametrize("table_outer", [True, False])
+    def test_table_decorator_survives_slots_in_either_order(self, table_outer):
+        # slots=True builds a new class from the old one's __dict__, so the
+        # own-dict lookup must still see the stamp whichever decorator ran first.
+        class Raw:
+            __annotations__ = {"id": Annotated[int, DBKey]}
+
+        if table_outer:
+            cls = cygnet.table("slotted")(dataclasses.dataclass(slots=True)(Raw))
+        else:
+            cls = dataclasses.dataclass(slots=True)(cygnet.table("slotted")(Raw))
+        assert TableMeta(cls).table_name == "slotted"
