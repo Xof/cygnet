@@ -1627,6 +1627,112 @@ class TestFollowBuilderSQL:
         assert params == []
 
 
+# --- #69: FOLLOW auto-aliases a target that is already in scope -------------
+
+
+@dataclasses.dataclass
+@cygnet.table("nodes")
+class Node:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int | None, cygnet.ForeignKey(Node)]
+    label: str
+
+
+@dataclasses.dataclass
+@cygnet.table("Members")
+class Member:
+    id: Annotated[int, DBKey]
+    name: str
+
+
+@dataclasses.dataclass
+@cygnet.table("tickets")
+class Ticket:
+    id: Annotated[int, DBKey]
+    created_by: Annotated[int, cygnet.ForeignKey(Member)]
+    updated_by: Annotated[int | None, cygnet.ForeignKey(Member)]
+
+
+NodeTable = cygnet.Table(Node)
+MemberTable = cygnet.Table(Member)
+TicketTable = cygnet.Table(Ticket)
+
+
+class TestFollowAutoAlias:
+    def test_self_fk_target_is_aliased(self):
+        sql, params = (
+            cygnet.SELECT(FakeDB()).FROM(NodeTable).FOLLOW(NodeTable.parent_id).sql()
+        )
+        assert sql == (
+            "SELECT nodes.id, nodes.parent_id, nodes.label, "
+            "nodes_parent_id.id, nodes_parent_id.parent_id, nodes_parent_id.label "
+            "FROM nodes INNER JOIN nodes AS nodes_parent_id "
+            "ON nodes.parent_id = nodes_parent_id.id"
+        )
+        assert params == []
+
+    def test_second_fk_to_same_target_is_aliased_and_quoted(self):
+        # The first FOLLOW keeps the canonical name, so single-FOLLOW SQL is
+        # unchanged; the second would duplicate "Members".  The table name
+        # needs quoting, so the generated alias does too.
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .FROM(TicketTable)
+            .FOLLOW(TicketTable.created_by)
+            .LEFT_FOLLOW(TicketTable.updated_by)
+            .sql()
+        )
+        assert 'INNER JOIN "Members" ON tickets.created_by = "Members".id' in sql
+        assert (
+            'LEFT JOIN "Members" AS "Members_updated_by" '
+            'ON tickets.updated_by = "Members_updated_by".id'
+        ) in sql
+        assert '"Members_updated_by".name' in sql
+
+    def test_fk_on_aliased_source_targeting_from_table(self):
+        parent = NodeTable.AS("p")
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .FROM(NodeTable)
+            .JOIN(parent, ON=parent.id == NodeTable.parent_id)
+            .FOLLOW(parent.parent_id)
+            .sql()
+        )
+        assert sql.endswith(
+            "INNER JOIN nodes AS nodes_parent_id ON p.parent_id = nodes_parent_id.id"
+        )
+
+    def test_generated_alias_collision_raises(self):
+        b = cygnet.SELECT(FakeDB()).FROM(NodeTable).FOLLOW(NodeTable.parent_id)
+        with pytest.raises(ValueError, match="nodes_parent_id"):
+            b.FOLLOW(NodeTable.parent_id)
+
+    def test_follow_before_from_raises(self):
+        with pytest.raises(ValueError, match="FROM"):
+            cygnet.SELECT(FakeDB()).FOLLOW(OrderTable.customer_id)
+
+    async def test_self_fk_rows_map_to_both_nodes(self):
+        db = FakeDB(rows=[(2, 1, "child", 1, None, "root")])
+        results = (
+            await cygnet.SELECT(db).FROM(NodeTable).LEFT_FOLLOW(NodeTable.parent_id)
+        )
+        assert results == [
+            (Node(id=2, parent_id=1, label="child"), Node(1, None, "root"))
+        ]
+
+    def test_follow_non_proxy_raises_type_error(self):
+        b = cygnet.SELECT(FakeDB()).FROM(OrderTable)
+        with pytest.raises(TypeError, match="not a column proxy"):
+            b.FOLLOW("customer_id")
+        with pytest.raises(TypeError, match="not a column proxy"):
+            b.LEFT_FOLLOW(42)
+
+    async def test_follow_helper_non_proxy_raises_type_error(self):
+        order = Order(id=1, customer_id=10, amount=1.0)
+        with pytest.raises(TypeError, match="not a column proxy"):
+            await cygnet.follow(FakeDB(), order, "customer_id")
+
+
 class TestFollowSQL:
     async def test_follow_generates_get(self):
         """follow() should query the target table by PK."""

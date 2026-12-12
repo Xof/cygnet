@@ -273,11 +273,12 @@ async def follow(db: DBAdapter, obj: Any, fk_column: Any) -> Any:
     """Load the object that a foreign key points to.
 
     Returns None if the FK value is None or no matching row exists.
+    Raises TypeError if fk_column is not a column proxy (#69).
     Raises ValueError if fk_column is not a foreign key.
     Raises TypeError if obj is not an instance of the FK column's table.
     """
     if not isinstance(fk_column, ColumnProxy):
-        raise ValueError(f"{fk_column!r} is not a column proxy")
+        raise TypeError(f"{fk_column!r} is not a column proxy")
 
     # Order of checks below: type-validate fk_column → type-validate obj →
     # check FK metadata → read FK value → null-short-circuit → SELECT.
@@ -323,12 +324,13 @@ async def follow_many(db: DBAdapter, objs: Sequence[Any], fk_column: Any) -> lis
     identity map, so this sharing is a batching artifact, not a guarantee;
     treat the returned objects as read snapshots.
 
-    Raises ``ValueError`` if ``fk_column`` is not a foreign-key column proxy;
-    ``TypeError`` if any object is not an instance of ``fk_column``'s table.
+    Raises ``TypeError`` if ``fk_column`` is not a column proxy (#69),
+    ``ValueError`` if it is not a foreign key, and ``TypeError`` if any
+    object is not an instance of ``fk_column``'s table.
     Issues no query when ``objs`` is empty or every FK value is ``None``.
     """
     if not isinstance(fk_column, ColumnProxy):
-        raise ValueError(f"{fk_column!r} is not a column proxy")
+        raise TypeError(f"{fk_column!r} is not a column proxy")
     field = fk_column._field
     source_meta = fk_column._table._meta
     objs = list(objs)  # materialise: we iterate twice and need len()

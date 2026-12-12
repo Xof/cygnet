@@ -476,6 +476,15 @@ accounts = await cygnet.follow_many(db, logs, LogTable.account_id)
 # is missing.  Objects sharing an FK value share the returned instance.
 ```
 
+`FOLLOW` needs `FROM` first. When the target table is already in the query
+(a self-referencing FK such as `Node.parent_id`, or a second FK to the same
+table), `FOLLOW` joins it under the alias `<table>_<fk column>`, so
+`FROM(NodeTable).FOLLOW(NodeTable.parent_id)` emits
+`INNER JOIN nodes AS nodes_parent_id`. To filter on the followed row, build
+the matching proxy: `parent = NodeTable.AS("nodes_parent_id")`, then
+`WHERE(parent.label == "root")`. A non-proxy argument to `FOLLOW`,
+`cygnet.follow` or `cygnet.follow_many` raises `TypeError`.
+
 `ForeignKey(target)` always references the target's primary key —
 composite PKs aren't supported. The target must be the class itself: a
 string such as `ForeignKey("Account")` is rejected with a `TypeError`. For a

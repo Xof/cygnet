@@ -7,7 +7,11 @@
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Annotated
+
 import cygnet
+from cygnet.annotations import DBKey
 from tests.conftest import Account, AccountTable, FakeDB, LogEntry, LogTable
 
 
@@ -186,3 +190,116 @@ class TestRowMapping:
         assert isinstance(log2, LogEntry)
         assert log1.message == "hello"
         assert log2.message == "world"
+
+
+# --- #57: a RIGHT/FULL join nulls every source to its left -----------------
+#
+# Three-table chains.  PG associates joins left to right, so a RIGHT or FULL
+# join at position k can NULL-extend the FROM table and every join before k,
+# including INNER ones.  Each row below is shaped like what PG returns for
+# that chain; columns are (ra.id, ra.v, rb.id, rb.a_id, rc.id, rc.b_id).
+
+
+@dataclasses.dataclass
+@cygnet.table("ra")
+class RA:
+    id: Annotated[int, DBKey]
+    v: int
+
+
+@dataclasses.dataclass
+@cygnet.table("rb")
+class RB:
+    id: Annotated[int, DBKey]
+    a_id: int
+
+
+@dataclasses.dataclass
+@cygnet.table("rc")
+class RC:
+    id: Annotated[int, DBKey]
+    b_id: int
+
+
+TA = cygnet.Table(RA)
+TB = cygnet.Table(RB)
+TC = cygnet.Table(RC)
+
+
+class TestOuterJoinNullabilityChains:
+    async def test_inner_then_right_nulls_inner_joined_table(self):
+        db = FakeDB(rows=[(None, None, None, None, 1, 999)])
+        results = await (
+            cygnet.SELECT(db)
+            .FROM(TA)
+            .JOIN(TB, ON=TB.a_id == TA.id)
+            .RIGHT_JOIN(TC, ON=TC.b_id == TB.id)
+        )
+        a, b, c = results[0]
+        assert a is None
+        assert b is None
+        assert c == RC(id=1, b_id=999)
+
+    async def test_inner_then_full_nulls_inner_joined_table(self):
+        db = FakeDB(
+            rows=[
+                (None, None, None, None, 1, 999),
+                (1, 10, 1, 1, None, None),
+            ]
+        )
+        results = await (
+            cygnet.SELECT(db)
+            .FROM(TA)
+            .JOIN(TB, ON=TB.a_id == TA.id)
+            .FULL_JOIN(TC, ON=TC.b_id == TB.id)
+        )
+        assert results[0] == (None, None, RC(id=1, b_id=999))
+        assert results[1] == (RA(id=1, v=10), RB(id=1, a_id=1), None)
+
+    async def test_right_then_left_keeps_middle_table_required(self):
+        # rb is preserved by its own RIGHT join and nothing later can NULL
+        # it, so a NULL-PK chunk there is hydrated, not turned into None.
+        db = FakeDB(rows=[(None, None, None, 7, None, None)])
+        results = await (
+            cygnet.SELECT(db)
+            .FROM(TA)
+            .RIGHT_JOIN(TB, ON=TB.a_id == TA.id)
+            .LEFT_JOIN(TC, ON=TC.b_id == TB.id)
+        )
+        a, b, c = results[0]
+        assert a is None
+        assert b == RB(id=None, a_id=7)  # type: ignore[arg-type]
+        assert c is None
+
+    async def test_full_then_inner_only_earlier_tables_can_miss(self):
+        # rc is INNER-joined after the FULL join: it is not marked nullable,
+        # so an all-NULL rc chunk still hydrates (the over-approximation runs
+        # one way only: earlier sources, never later ones).
+        db = FakeDB(
+            rows=[
+                (None, None, 1, 1, 1, 1),
+                (1, 10, None, None, None, None),
+            ]
+        )
+        results = await (
+            cygnet.SELECT(db)
+            .FROM(TA)
+            .FULL_JOIN(TB, ON=TB.a_id == TA.id)
+            .JOIN(TC, ON=TC.b_id == TB.id)
+        )
+        assert results[0] == (None, RB(id=1, a_id=1), RC(id=1, b_id=1))
+        assert results[1] == (
+            RA(id=1, v=10),
+            None,
+            RC(id=None, b_id=None),  # type: ignore[arg-type]
+        )
+
+    async def test_left_then_right_unchanged(self):
+        db = FakeDB(rows=[(None, None, None, None, 1, 999)])
+        results = await (
+            cygnet.SELECT(db)
+            .FROM(TA)
+            .LEFT_JOIN(TB, ON=TB.a_id == TA.id)
+            .RIGHT_JOIN(TC, ON=TC.b_id == TB.id)
+        )
+        assert results[0] == (None, None, RC(id=1, b_id=999))
