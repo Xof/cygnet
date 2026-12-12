@@ -34,7 +34,12 @@ class TestLateralRender:
         sql = db.last_sql
         # The lateral subquery is inlined; outer SELECT references its
         # alias-prefixed column.
-        assert "INNER JOIN LATERAL (" in sql
+        assert sql == (
+            "SELECT accounts.name, recent.message FROM accounts "
+            "INNER JOIN LATERAL (SELECT log_entries.message FROM log_entries "
+            "WHERE (log_entries.account_id = accounts.id) "
+            "ORDER BY log_entries.id DESC LIMIT 1) recent(message) ON true"
+        )
         assert ") recent(message) ON true" in sql
         assert "recent.message" in sql
         # Inner correlation refs the outer table directly:
@@ -57,7 +62,12 @@ class TestLateralRender:
             .FROM(AccountTable)
             .LEFT_JOIN_LATERAL(lat)
         )
-        assert "LEFT JOIN LATERAL (" in db.last_sql
+        assert db.last_sql == (
+            "SELECT accounts.name, recent.message FROM accounts "
+            "LEFT JOIN LATERAL (SELECT log_entries.message FROM log_entries "
+            "WHERE (log_entries.account_id = accounts.id) LIMIT 1) "
+            "recent(message) ON true"
+        )
 
     async def test_explicit_on_clause(self):
         """ON defaults to `true` (PG syntax requirement) but the user
@@ -79,7 +89,13 @@ class TestLateralRender:
         # The custom ON clause shows up instead of the default `true`.
         # Predicate rendering for a single comparison is bare (no outer
         # parens) — consistent with how regular JOIN ... ON clauses render.
-        assert "LEFT JOIN LATERAL (" in db.last_sql
+        assert db.last_sql == (
+            "SELECT accounts.name, r.message FROM accounts "
+            "LEFT JOIN LATERAL (SELECT log_entries.message FROM log_entries "
+            "WHERE (log_entries.account_id = accounts.id) LIMIT 1) "
+            "r(message) ON accounts.id > $1"
+        )
+        assert db.last_params == [0]
         assert "ON accounts.id > $" in db.last_sql
         assert ") r(message) ON " in db.last_sql  # alias before ON, not `true`
 
@@ -160,6 +176,12 @@ class TestLateralWithExistingFeatures:
         )
         sql = db.last_sql
         assert "LEFT JOIN log_entries ON" in sql
-        assert "LEFT JOIN LATERAL (" in sql
+        assert sql == (
+            "SELECT accounts.name, r.message FROM accounts "
+            "LEFT JOIN log_entries ON accounts.id = log_entries.account_id "
+            "LEFT JOIN LATERAL (SELECT log_entries.message FROM log_entries "
+            "WHERE (log_entries.account_id = accounts.id) LIMIT 1) "
+            "r(message) ON true"
+        )
         # LATERAL appears AFTER the regular LEFT JOIN (declaration order).
         assert sql.index("LEFT JOIN log_entries") < sql.index("LEFT JOIN LATERAL")

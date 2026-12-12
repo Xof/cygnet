@@ -1539,7 +1539,9 @@ class Executor:
         """
         meta = TableProxy(type(obj))._meta
 
-        if meta.pk is None:
+        # Unreachable via TableProxy: TableMeta enforces exactly one PK at
+        # introspection, so building the proxy above already raised.
+        if meta.pk is None:  # pragma: no cover
             raise TypeError(
                 f"{type(obj).__name__} has no primary key — "
                 f"cannot use save(), use INSERT or UPDATE directly"

@@ -69,7 +69,10 @@ class TestSelectSQL:
             .WHERE(AccountTable.name == "Fred")
             .WHERE(AccountTable.id > 5)
         )
-        assert "WHERE" in db.last_sql
+        assert db.last_sql == (
+            "SELECT accounts.id, accounts.name, accounts.email FROM accounts "
+            "WHERE (accounts.name = $1) AND (accounts.id > $2)"
+        )
         assert db.last_params == ["Fred", 5]
 
     async def test_select_columnar(self):
@@ -910,6 +913,12 @@ class TestColumnDefaultsCacheFlush:
             .INTO(WidgetTable)
             .VALUES(Widget(id=None, name="x", created_at=None))
         )
+        # The probe still ran (created_at omitted, RETURNING-refreshed), so
+        # the flush left the adapter usable rather than poisoning its cache.
+        assert db.last_sql == (
+            "INSERT INTO widgets (name) VALUES ($1) RETURNING id, created_at"
+        )
+        assert db.last_params == ["x"]
 
 
 class TestUpdateSQL:
@@ -920,9 +929,8 @@ class TestUpdateSQL:
             .SET(AccountTable, name="Wilma")
             .WHERE(AccountTable.id == 1)
         )
-        assert "UPDATE accounts SET" in db.last_sql
-        assert "WHERE" in db.last_sql
-        assert "Wilma" in db.last_params
+        assert db.last_sql == "UPDATE accounts SET name = $1 WHERE (accounts.id = $2)"
+        assert db.last_params == ["Wilma", 1]
 
     async def test_update_object(self):
         db = FakeDB()
@@ -1024,22 +1032,32 @@ class TestSaveSQL:
         db = FakeDB(rows=[(99,)])
         acc = Account(id=None, name="Fred", email="fred@example.com")
         await cygnet.save(db, acc)
-        assert "INSERT INTO" in db.last_sql
-        assert "RETURNING" in db.last_sql
+        assert db.last_sql == (
+            "INSERT INTO accounts (name, email) VALUES ($1, $2) RETURNING id"
+        )
+        assert db.last_params == ["Fred", "fred@example.com"]
         assert acc.id == 99
 
     async def test_save_existing_dbkey(self):
         db = FakeDB()
         acc = Account(id=1, name="Fred", email="fred@example.com")
         await cygnet.save(db, acc)
-        assert "ON CONFLICT" in db.last_sql
-        assert "DO UPDATE SET" in db.last_sql
+        assert db.last_sql == (
+            "INSERT INTO accounts (id, name, email) VALUES ($1, $2, $3) "
+            "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, "
+            "email = EXCLUDED.email"
+        )
+        assert db.last_params == [1, "Fred", "fred@example.com"]
 
     async def test_save_appkey(self):
         db = FakeDB()
         ev = Event(id="evt-abc", name="Launch")
         await cygnet.save(db, ev)
-        assert "ON CONFLICT" in db.last_sql
+        assert db.last_sql == (
+            "INSERT INTO events (id, name) VALUES ($1, $2) "
+            "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"
+        )
+        assert db.last_params == ["evt-abc", "Launch"]
 
     async def test_save_appkey_none_raises(self):
         db = FakeDB()
@@ -1068,7 +1086,13 @@ class TestSaveSQL:
 
         db = FakeDB()
         await cygnet.save(db, PKOnly(id="abc"))
-        assert "INSERT INTO" in db.last_sql
+        # With no non-PK column to update, the upsert re-assigns the PK so
+        # the statement stays valid PG (DO UPDATE SET needs at least one).
+        assert db.last_sql == (
+            "INSERT INTO pkonlys (id) VALUES ($1) "
+            "ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id"
+        )
+        assert db.last_params == ["abc"]
 
     async def test_save_column_rename_in_upsert(self):
         """Upsert SQL should use DB column names throughout."""
@@ -1076,7 +1100,10 @@ class TestSaveSQL:
         obj = TaggedAccount(account_id=1, tag="vip")
         await cygnet.save(db, obj)
         assert "tag_name" in db.last_sql
-        assert "ON CONFLICT" in db.last_sql
+        assert db.last_sql == (
+            "INSERT INTO taggedaccounts (account_id, tag_name) VALUES ($1, $2) "
+            "ON CONFLICT (account_id) DO UPDATE SET tag_name = EXCLUDED.tag_name"
+        )
 
 
 # ── B3: save() honours schema DEFAULTs (matches run_insert/run_create) ────
@@ -1201,17 +1228,30 @@ class TestAliasedDMLRejected:
         """Sanity: the guard only fires on aliased proxies — the canonical
         ``Table(cls)`` proxy still passes through every DML method."""
         db = FakeDB(rows=[(1,)])
-        # All three verbs accept the unaliased proxy without raising.
-        cygnet.INSERT(db).INTO(AccountTable)
-        cygnet.UPDATE(db).SET(AccountTable, name="x")
-        cygnet.DELETE(db).FROM(AccountTable)
+        # All three verbs accept the unaliased proxy and render against the
+        # bare table name.
+        assert cygnet.INSERT(db).INTO(AccountTable).VALUES(
+            Account(id=None, name="x", email="e")
+        ).sql() == (
+            "INSERT INTO accounts (name, email) VALUES ($1, $2) RETURNING id",
+            ["x", "e"],
+        )
+        assert cygnet.UPDATE(db).SET(AccountTable, name="x").WHERE(
+            AccountTable.id == 1
+        ).sql() == ("UPDATE accounts SET name = $1 WHERE (accounts.id = $2)", ["x", 1])
+        assert cygnet.DELETE(db).FROM(AccountTable).WHERE(
+            AccountTable.id == 1
+        ).sql() == ("DELETE FROM accounts WHERE (accounts.id = $1)", [1])
 
 
 class TestGetSQL:
     async def test_get_produces_correct_where(self):
         db = FakeDB(rows=[(1, "Fred", "fred@example.com")])
         result = await cygnet.get(db, AccountTable, id=1)
-        assert "WHERE" in db.last_sql
+        assert db.last_sql == (
+            "SELECT accounts.id, accounts.name, accounts.email FROM accounts "
+            "WHERE (accounts.id = $1)"
+        )
         assert db.last_params == [1]
         assert isinstance(result, Account)
         assert result.name == "Fred"
@@ -1306,7 +1346,9 @@ class TestCreateSQL:
         db = FakeDB(rows=[(42,)])
         acc = Account(id=None, name="Fred", email="fred@example.com")
         result = await cygnet.create(db, acc)
-        assert "INSERT INTO" in db.last_sql
+        assert db.last_sql == (
+            "INSERT INTO accounts (name, email) VALUES ($1, $2) RETURNING id"
+        )
         assert "RETURNING id" in db.last_sql
         assert "ON CONFLICT" not in db.last_sql
         assert result.id == 42
@@ -1317,7 +1359,7 @@ class TestCreateSQL:
         db = FakeDB(rows=[])
         ev = Event(id="evt-123", name="Launch")
         result = await cygnet.create(db, ev)
-        assert "INSERT INTO" in db.last_sql
+        assert db.last_sql == "INSERT INTO events (id, name) VALUES ($1, $2)"
         assert "RETURNING" not in db.last_sql
         assert "ON CONFLICT" not in db.last_sql
         assert "evt-123" in db.last_params
@@ -1382,7 +1424,11 @@ class TestBuilderSQL:
         )
         assert "SELECT accounts.name FROM accounts" in sql
         assert "INNER JOIN log_entries ON" in sql
-        assert "WHERE" in sql
+        assert sql == (
+            "SELECT accounts.name FROM accounts INNER JOIN log_entries "
+            "ON accounts.id = log_entries.account_id WHERE (accounts.name = $1) "
+            "GROUP BY accounts.name ORDER BY accounts.name ASC LIMIT 10"
+        )
         assert "GROUP BY accounts.name" in sql
         assert "ORDER BY accounts.name ASC" in sql
         assert "LIMIT 10" in sql
@@ -1604,7 +1650,11 @@ class TestFollowBuilderSQL:
             .WHERE(OrderTable.amount > 100)
         )
         assert "INNER JOIN customers ON" in db.last_sql
-        assert "WHERE" in db.last_sql
+        assert db.last_sql == (
+            "SELECT orders.id, orders.customer_id, orders.amount, customers.id, "
+            "customers.name FROM orders INNER JOIN customers "
+            "ON orders.customer_id = customers.id WHERE (orders.amount > $1)"
+        )
         assert db.last_params == [100]
 
     def test_follow_sql_method(self):
@@ -1785,3 +1835,97 @@ class TestInsertValueSourceExclusion:
         b = cygnet.INSERT(db).INTO(AccountTable).SELECT(source)
         with pytest.raises(ValueError, match="cannot combine VALUES with SELECT"):
             b.VALUES(Account(id=None, name="Fred", email="f@x.com"))
+
+
+class TestResidualBuilderErrors:
+    """#73.2: builder/executor error paths with no other test."""
+
+    def test_values_after_bulk_values_raises(self):
+        db = FakeDB()
+        b = (
+            cygnet.INSERT(db)
+            .INTO(AccountTable)
+            .BULK_VALUES([Account(id=None, name="a", email="a@x")])
+        )
+        with pytest.raises(ValueError, match="cannot combine VALUES with BULK_VALUES"):
+            b.VALUES(Account(id=None, name="b", email="b@x"))
+
+    def test_bulk_values_after_select_raises(self):
+        db = FakeDB()
+        src = cygnet.SELECT(db, AccountTable.name, AccountTable.email).FROM(
+            AccountTable
+        )
+        b = cygnet.INSERT(db).INTO(AccountTable).SELECT(src)
+        with pytest.raises(ValueError, match="cannot combine BULK_VALUES with SELECT"):
+            b.BULK_VALUES([Account(id=None, name="a", email="a@x")])
+
+    def test_delete_returning_without_columns_raises(self):
+        db = FakeDB()
+        with pytest.raises(ValueError, match="RETURNING requires at least one column"):
+            cygnet.DELETE(db).FROM(AccountTable).RETURNING()
+
+    def test_join_without_from_raises(self):
+        db = FakeDB()
+        b = cygnet.SELECT(db, AccountTable.name).JOIN(
+            LogTable, ON=AccountTable.id == LogTable.account_id
+        )
+        with pytest.raises(ValueError, match="JOIN requires FROM"):
+            b.sql()
+
+    async def test_insert_select_inference_needs_explicit_columns(self):
+        db = FakeDB()
+        src = cygnet.SELECT(db).FROM(AccountTable)
+        with pytest.raises(ValueError, match="column inference requires"):
+            await cygnet.INSERT(db).INTO(AccountTable).SELECT(src)
+
+
+class TestResidualInsertPaths:
+    """#73.2: run_insert / run_save branches with no other test."""
+
+    async def test_insert_select_into_appkey_returns_none(self):
+        # Only DBKey targets get RETURNING (to surface generated PKs); an
+        # AppKey target has nothing to report back.
+        db = FakeDB(rows=[("ignored",)])
+        src = cygnet.SELECT(db, EventTable.id, EventTable.name).FROM(EventTable)
+        result = await cygnet.INSERT(db).INTO(EventTable).SELECT(src)
+        assert result is None
+        assert db.last_sql == (
+            "INSERT INTO events (id, name) SELECT events.id, events.name FROM events"
+        )
+
+    async def test_appkey_omitted_default_refreshed_from_returning(self):
+        db = DefaultsFakeDB(rows=[("ts",)], defaults={"stamped": {"created_at"}})
+        obj = Stamped(id="k", created_at=None)
+        result = await cygnet.INSERT(db).INTO(StampedTable).VALUES(obj)
+        assert result is None
+        assert db.last_sql == (
+            "INSERT INTO stamped (id) VALUES ($1) RETURNING created_at"
+        )
+        assert obj.created_at == "ts"
+
+    async def test_appkey_omitted_default_do_nothing_skip_returns_none(self):
+        # A skipped conflict returns no row; that is the normal outcome,
+        # not the S28 driver-bug raise, so the defaulted field stays None.
+        db = DefaultsFakeDB(rows=[], defaults={"stamped": {"created_at"}})
+        obj = Stamped(id="k", created_at=None)
+        result = await (
+            cygnet.INSERT(db).INTO(StampedTable).VALUES(obj).ON_CONFLICT_DO_NOTHING()
+        )
+        assert result is None
+        assert obj.created_at is None
+
+    async def test_upsert_returning_no_row_raises(self):
+        db = DefaultsFakeDB(rows=[], defaults={"widgets": {"created_at"}})
+        w = Widget(id=7, name="Gear", created_at=None)
+        with pytest.raises(RuntimeError, match="UPSERT…RETURNING produced no row"):
+            await cygnet.save(db, w)
+
+
+@dataclasses.dataclass
+@cygnet.table("stamped")
+class Stamped:
+    id: Annotated[str, AppKey]
+    created_at: str | None = None
+
+
+StampedTable = cygnet.Table(Stamped)
