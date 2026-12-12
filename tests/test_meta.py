@@ -19,6 +19,13 @@ from cygnet.meta import TableMeta
 from tests.conftest import Account, Event, LogEntry, TaggedAccount
 
 
+# A hashable dataclass *instance* (frozen, so eq=True still yields __hash__)
+# is a non-class target that dataclasses.is_dataclass() nevertheless accepts.
+@dataclasses.dataclass(frozen=True)
+class _FrozenAppKeyModel:
+    id: Annotated[str, AppKey]
+
+
 class TestTableMeta:
     def test_basic_fields(self):
         meta = TableMeta(Account)
@@ -161,6 +168,52 @@ class TestTableMeta:
 
     def test_table_proxy_cache_identity(self):
         assert cygnet.Table(Account) is cygnet.Table(Account)
+
+    def test_failed_table_leaves_no_proxy_while_exception_held(self):
+        # #33: the failed proxy's own frame stays reachable from the held
+        # traceback, so a cache entry that survived the failure would be
+        # served to the next call as a proxy with no _meta.  pytest.raises'
+        # ExceptionInfo is exactly such a holder.
+        from cygnet.proxy import _proxy_cache
+
+        class NotDC:
+            pass
+
+        with pytest.raises(TypeError, match="NotDC is not a dataclass") as exc:
+            cygnet.Table(NotDC)
+        assert exc.value.__traceback__ is not None
+        assert NotDC not in _proxy_cache
+        with pytest.raises(TypeError, match="NotDC is not a dataclass"):
+            cygnet.Table(NotDC)
+
+    @pytest.mark.parametrize(
+        "ctor", [cygnet.Table, TableMeta], ids=["Table", "TableMeta"]
+    )
+    @pytest.mark.parametrize(
+        ("target", "rendered"),
+        [
+            (42, "42"),
+            (int | None, "int | None"),
+            (_FrozenAppKeyModel("x"), "_FrozenAppKeyModel(id='x')"),
+        ],
+        ids=["int", "union", "dataclass-instance"],
+    )
+    def test_direct_non_class_target_raises_typeerror(self, ctor, target, rendered):
+        # 34a: a non-class target passed directly must be rejected as a
+        # TypeError naming it, from inside the evicting try, so neither cache
+        # keeps an entry while the exception is held and a repeat call is
+        # just as loud.  A (hashable) dataclass instance passes is_dataclass,
+        # so it is here to pin the isinstance(type) half of the guard.
+        from cygnet.meta import _cache
+        from cygnet.proxy import _proxy_cache
+
+        with pytest.raises(TypeError) as exc:
+            ctor(target)
+        assert f"{rendered} is not a dataclass" in str(exc.value)
+        assert target not in _cache
+        assert target not in _proxy_cache
+        with pytest.raises(TypeError, match="is not a dataclass"):
+            ctor(target)
 
 
 # Module-level models for FK tests — must be at module scope so that
