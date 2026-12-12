@@ -190,6 +190,52 @@ class TestSetOps:
         # limit 2 → Barney, Fred (all capitalised, so ASCII order is stable).
         assert [r[0] for r in res] == ["Barney", "Fred"]
 
+    async def test_union_then_intersect_evaluates_left_to_right(self, seeded):
+        """#60: (Fred ∪ Lonely) ∩ {Lonely, Barney} = {Lonely}.  The flat
+        rendering let PG group it as Fred ∪ (Lonely ∩ …) = {Fred, Lonely}."""
+        res = await (
+            cygnet.SELECT(seeded, AccTable.name)
+            .FROM(AccTable)
+            .WHERE(AccTable.id == 1)
+            .UNION(
+                cygnet.SELECT(seeded, AccTable.name)
+                .FROM(AccTable)
+                .WHERE(AccTable.id == 2)
+            )
+            .INTERSECT(
+                cygnet.SELECT(seeded, AccTable.name)
+                .FROM(AccTable)
+                .WHERE(AccTable.id >= 2)
+            )
+        )
+        assert [r[0] for r in res] == ["Lonely"]
+
+    async def test_compound_order_by_column_proxy(self, seeded):
+        """#60: a column proxy in a compound ORDER BY renders unqualified,
+        which PG accepts (the qualified form raised "missing FROM-clause
+        entry")."""
+        res = await (
+            cygnet.SELECT(seeded, AccTable.name)
+            .FROM(AccTable)
+            .WHERE(AccTable.id <= 2)
+            .UNION(
+                cygnet.SELECT(seeded, AccTable.name)
+                .FROM(AccTable)
+                .WHERE(AccTable.id >= 2)
+            )
+            .ORDER_BY(AccTable.name, DESC=True)
+        )
+        assert [r[0] for r in res] == ["Lonely", "Fred", "Barney"]
+
+    async def test_literal_order_key_with_desc(self, seeded):
+        """#70.1: ORDER_BY(lit(...), DESC=True) sorts descending."""
+        res = await (
+            cygnet.SELECT(seeded, AccTable.name)
+            .FROM(AccTable)
+            .ORDER_BY(cygnet.lit("name"), DESC=True)
+        )
+        assert [r[0] for r in res] == ["Lonely", "Fred", "Barney"]
+
     async def test_operand_with_own_order_by_limit(self, seeded):
         """B7 end-to-end: a set-op operand carrying its OWN ORDER BY / LIMIT is
         parenthesised and runs against real PG.  Pre-B7 this rendered as invalid

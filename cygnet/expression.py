@@ -1084,11 +1084,13 @@ class WindowSpec:
             order_parts: list[str] = []
             for c, direction in self.order_by:
                 rendered = c.render_sql(params)
-                # Same opt-out path SelectBuilder.ORDER_BY uses: a
-                # Literal that already contains its own direction
-                # (e.g. cygnet.lit("created_at DESC")) shouldn't get
-                # another suffix appended.
-                if not getattr(c, "_renders_own_direction", False):
+                # Same rule SelectBuilder.ORDER_BY uses: a Literal that may
+                # already contain its own direction (e.g.
+                # cygnet.lit("created_at DESC")) skips only the implicit
+                # ASC; an explicit DESC is always appended (#70.1).
+                if direction != "ASC" or not getattr(
+                    c, "_renders_own_direction", False
+                ):
                     rendered += f" {direction}"
                 order_parts.append(rendered)
             parts.append(f"ORDER BY {', '.join(order_parts)}")
