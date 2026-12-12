@@ -108,7 +108,7 @@ class TableProxy[T]:
             return
         # Set the flag BEFORE building the proxy state.  The ordering is
         # defensive: no known caller re-enters TableProxy during TableMeta()
-        # (meta.py never references TableProxy), but if one did, the guard
+        # (meta.py never imports or calls TableProxy), but if one did, the guard
         # would short-circuit it rather than let it half-initialise twice.
         # A failed build is evicted from _proxy_cache below (#33), so the
         # flag cannot leave a stale proxy behind.
