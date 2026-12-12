@@ -22,7 +22,7 @@ edge) and `predicate.__invert__` → `expression.PrefixOp` (the reverse of
 
 | Module | Responsibility | Key symbols |
 |---|---|---|
-| `__init__.py` | Public API surface; query-verb factories | `Table`, `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`, `get`/`save`/`create`/`follow`/`follow_many`, `lit`/`op`/`ops`/`exists`/`row`/`in_`, `transaction`, `cte`/`recursive_cte`/`lateral` |
+| `__init__.py` | Public API surface (`__all__` is the contract; re-exports `TableProxy`/`ColumnProxy`/builders/`Literal` for annotations); query-verb factories | `Table`, `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`, `get`/`save`/`create`/`follow`/`follow_many`, `lit`/`op`/`ops`/`exists`/`row`/`in_`, `transaction`, `cte`/`recursive_cte`/`lateral` |
 | `annotations.py` | Passive metadata markers, introspected by `meta` | `DBKey`, `AppKey`, `Column`, `ForeignKey`, `@table` |
 | `meta.py` | Dataclass → `TableMeta`/`FieldMeta` introspection; picks the per-class `row_builder` (positional vs kwargs) | `TableMeta` (WeakValueDict-cached per class; `.fields` excludes ClassVar/InitVar/KW_ONLY; `.row_builder`) |
 | `proxy.py` | Attribute access → predicate AST | `TableProxy[T]`, `ColumnProxy[FT]` (per-class singletons; `.AS()` bypasses cache) |
@@ -112,7 +112,7 @@ wrapper.
 - **Change row→object hydration** → construction strategy in `meta.py` (`_make_row_builder`); per-query mapping in `executor.py`.
 - **Add a new expression node** → implement `render_sql(self, params)`; it composes everywhere automatically (the operator-overload menu is the `_InfixOps` mixin in `predicate.py`).
 - **Add PK/FK/column semantics** → marker in `annotations.py` + introspection in `meta.py`.
-- **Change how column types render in generated stubs** → `stubs._format_type` (classes by `__qualname__`, via `isinstance(t, type)`; unions/generics via `str()`); model classes in the generated `TableProxy[...]`/`cygnet.Table(...)` text are likewise `__qualname__`. Known out-of-scope stub inputs (no imports emitted for model or column types; user classes inside unions/generics render module-qualified; classes defined inside a function do not parse) are the residuals list in the `stubs.py` module header and `_format_type` docstring — record newly found ones there rather than patching case by case. `meta._type_name` is a deliberate duplicate for error messages and uses `__name__`; keep the discriminators in step.
+- **Change how column types render in generated stubs** → `stubs._format_type` (classes by `__qualname__`, via `isinstance(t, type)`; unions/generics via `str()`); model classes in the generated `TableProxy[...]`/`cygnet.Table(...)` text are likewise `__qualname__`. Known out-of-scope stub inputs (no imports emitted for model or column types; user classes inside unions/generics render module-qualified; classes defined inside a function do not parse; imported proxies are detected from top-level `import` statements in the module source, so star-imports and other bindings count as defined here) are the residuals list in the `stubs.py` module header and `_format_type` docstring — record newly found ones there rather than patching case by case. `meta._type_name` is a deliberate duplicate for error messages and uses `__name__`; keep the discriminators in step.
 - **Add a `db` adapter** → satisfy the `DBAdapter` Protocol (`expression.py`); `psycopg_db.py` / `asyncpg_db.py` are the two references (`isinstance(adapter, DBAdapter)` checks shape).
 
 ---
