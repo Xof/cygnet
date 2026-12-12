@@ -106,10 +106,12 @@ class TableProxy[T]:
         # identity comparisons elsewhere in the codebase.
         if hasattr(self, "_initialised"):
             return
-        # Set the flag BEFORE building the proxy state.  TableMeta() can in
-        # principle trigger further attribute access on `self` (e.g., during
-        # an exception's __repr__), and we want the guard to short-circuit
-        # those nested calls cleanly rather than half-initialise twice.
+        # Set the flag BEFORE building the proxy state.  The ordering is
+        # defensive: no known caller re-enters TableProxy during TableMeta()
+        # (meta.py never references TableProxy), but if one did, the guard
+        # would short-circuit it rather than let it half-initialise twice.
+        # A failed build is evicted from _proxy_cache below (#33), so the
+        # flag cannot leave a stale proxy behind.
         self._initialised = True
         try:
             self._meta = TableMeta(target_cls)
