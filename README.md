@@ -229,6 +229,15 @@ source = (
 new_ids = await cygnet.INSERT(db).INTO(ArchiveTable).SELECT(source)
 ```
 
+A `DBKey` that is `None` is never sent.  With an adapter that implements
+`column_defaults` (`PsycopgDB` does), a `None` field whose column has a
+schema `DEFAULT` is not sent either and is read back via `RETURNING`; in
+`BULK_VALUES` that cell is written as `DEFAULT`.  `VALUES(**kwargs)` sends
+only the fields you name.  When nothing is left to send, the statement
+becomes `INSERT … DEFAULT VALUES` (bulk: `(id) VALUES (DEFAULT), …`).
+`INSERT(db).INTO(T)` with no `VALUES` / `BULK_VALUES` / `SELECT` raises
+`ValueError`; call `VALUES()` to insert an all-default row.
+
 ### UPDATE
 
 ```python
@@ -344,6 +353,21 @@ await (
     .DO_UPDATE(name="Updated", email="new@example.com")
 )
 
+# DO UPDATE with an expression: SQL expressions render in place (as in
+# UPDATE … SET), so an upsert counter works.
+@dataclasses.dataclass
+class Counter:
+    id: Annotated[str, cygnet.AppKey]
+    n: int
+
+CounterTable = cygnet.Table(Counter)
+
+await (
+    cygnet.INSERT(db).INTO(CounterTable).VALUES(Counter(id="hits", n=1))
+    .ON_CONFLICT(CounterTable.id)
+    .DO_UPDATE(n=CounterTable.n + 1)
+)
+
 # DO UPDATE FROM EXCLUDED: rewrite the existing row with the values
 # the new row tried to insert.  This is what save() does internally.
 await (
@@ -358,6 +382,11 @@ and the awaited builder yields `None`.  This is the *only* case where
 an empty `RETURNING` is treated as a normal outcome — without
 `ON_CONFLICT`, an empty `RETURNING` still raises (the same
 silent-failure guard as before).
+
+A conflict target needs an action: `ON_CONFLICT(...)` or
+`ON_CONFLICT_CONSTRAINT(...)` without `DO_NOTHING` / `DO_UPDATE` /
+`DO_UPDATE_FROM_EXCLUDED` raises `ValueError` when rendered.  Target and
+`DO_UPDATE_FROM_EXCLUDED` columns must belong to the `INTO` table.
 
 ### save() — upsert
 
@@ -386,7 +415,9 @@ SET` clause, then refreshed via `RETURNING`.  Consequences:
 
 In other words, `obj.created_at = None` is now a signal to "leave the DB's
 value alone"; use `UPDATE` if you need to write a literal NULL to a
-`DEFAULT`ed column.  Adapters that don't implement the optional
+`DEFAULT`ed column.  Only the omitted columns are read back: a column
+that was sent is not re-read, so a value changed by a trigger or a
+generated column is not reflected on `obj`.  Adapters that don't implement the optional
 `column_defaults` protocol method (e.g. `FakeDB`) see the historical
 shape: every field emitted, no `RETURNING`.
 
@@ -1070,8 +1101,8 @@ accounts = await cygnet.SELECT(db).FROM(AccountTable)
 asyncpg speaks libpq's native `$N` placeholders — exactly what Cygnet
 emits — so there's no `$N`→`%s` translation. This is a first cut: it
 implements the two required methods but neither optional one (`stream()`
-nor `column_defaults()`), so a `None`-valued non-PK column with a schema
-`DEFAULT` is inserted as an explicit NULL rather than letting the
+nor `column_defaults()`), so a `None`-valued non-PK field of an object with
+a schema `DEFAULT` is inserted as an explicit NULL rather than letting the
 `DEFAULT` fire — a SERIAL/`DBKey` primary key is unaffected. The
 rationale is in **[THEORY.md](THEORY.md)**.
 

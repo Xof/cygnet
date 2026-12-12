@@ -197,7 +197,10 @@ the full field-order pass, byte-identical to the single-row path it now duplicat
 speed — including that an `AppKey`-None short-circuits *before* a cross-row shape
 mismatch is reported. That duplication is the cost of the hoist and is flagged as a
 landmine in [ARCHITECTURE.md](ARCHITECTURE.md); ADR `PF1` records the measurements and
-the rejected alternative.
+the rejected alternative. The loop later took over the first row too, so it can write
+the `DEFAULT` keyword into a `None` cell of a DEFAULT-bearing column: one column list
+has to serve every row, so bulk cannot drop the column the way single-row INSERT does
+(ADR 0038).
 
 **The round-trip is the read-throughput ceiling, so the library's lever is fewer of
 them.** A real-PG spike measured what the two hotspot paragraphs above imply: end-to-end
@@ -327,11 +330,14 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   gets the suffix" rule silently dropped `DESC` from `op()` expressions — so the flag
   is the fix, and a new direction-bearing renderable in `ORDER_BY` must set it or it
   gets a spurious trailing `ASC`.
-- **`save()` doesn't refresh on upsert.** The `ON CONFLICT DO UPDATE` path emits no
-  `RETURNING`, so triggers / generated columns / `DEFAULT` on update leave the
-  in-memory object stale — while the fresh-INSERT path *does* refresh. This
-  inconsistency is deliberate-for-now, not a bug you should "fix" without reading
-  `OQ1` first; someone may be relying on the cheaper upsert.
+- **`save()`'s upsert re-reads only what it left to the DEFAULT.** A `None` field
+  whose column has a schema `DEFAULT` is omitted from both the `INSERT` list and
+  `DO UPDATE SET`, and `RETURNING` reads it back; columns that were sent are not
+  re-read, so triggers or generated columns can still leave the object stale. The
+  same rule means `save()` cannot write NULL to a `DEFAULT`ed column: `None` there
+  means "leave the stored value alone", and `UPDATE` is the way to write a NULL. This
+  is deliberate (ADR 0037): sending the `None` would make a `save()` of a partly
+  built `AppKey` object wipe existing values.
 - **Row values carry two inherited surprises.** `RowValue` (`expression.py`) renders
   `(a, b)` and overrides the six comparisons so a tuple on the right becomes a *row*
   (`= ($1, $2)`) rather than one bound parameter — without that override the shared
@@ -417,8 +423,9 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
 - **The asyncpg adapter is a deliberate first cut.** It implements only the two
   required protocol methods. No `stream`, so `AsyncpgDB` can't back
   `SelectBuilder.stream()`. No `column_defaults`, which has a concrete consequence: a
-  `None`-valued *non-PK* column with a schema-side `DEFAULT` is inserted as an explicit
-  `NULL` rather than letting the DEFAULT fire (and a `NOT NULL DEFAULT` column then
+  `None`-valued *non-PK* field of an object with a schema-side `DEFAULT` is inserted as
+  an explicit `NULL` rather than letting the DEFAULT fire (`VALUES(**kwargs)` is the
+  exception: it sends only the named fields) (and a `NOT NULL DEFAULT` column then
   errors). A SERIAL/`DBKey` PK is unaffected — it is omitted unconditionally and read
   back via `RETURNING`. Don't reach for `AsyncpgDB` on a schema that leans on non-PK
   DEFAULTs without first implementing `column_defaults` (copy psycopg's). The per-row

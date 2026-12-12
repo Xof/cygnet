@@ -799,6 +799,11 @@ class InsertBuilder(_Builder):
         # _OnConflictSpec.__post_init__ and the executor reads a single
         # struct.  None means "no ON CONFLICT clause".
         self._on_conflict: _OnConflictSpec | None = None
+        # Set by VALUES() even when it is called with no arguments: an empty
+        # VALUES() legitimately renders DEFAULT VALUES, while an INSERT with
+        # no value source at all is a mistake to raise on (#58), and
+        # _obj/_kwargs alone cannot tell those two apart.
+        self._values_set = False
 
     def INTO(self, table: TableProxy[Any]) -> InsertBuilder:
         """Set the INSERT target table.
@@ -831,6 +836,7 @@ class InsertBuilder(_Builder):
             raise ValueError("INSERT cannot combine VALUES with SELECT")
         self._obj = obj
         self._kwargs = kwargs
+        self._values_set = True
         return self
 
     def BULK_VALUES(self, objs: list[Any]) -> InsertBuilder:  # noqa: N802
@@ -843,20 +849,27 @@ class InsertBuilder(_Builder):
         two calls if you need that.
 
         After awaiting, each object's DBKey gets populated from RETURNING
-        in input order, mirroring single-row VALUES behaviour.
+        in input order, mirroring single-row VALUES behaviour.  With an
+        adapter that implements ``column_defaults``, a None cell in a
+        DEFAULT-bearing column renders ``DEFAULT`` and that object's field
+        is refreshed from RETURNING, as single-row VALUES does.
 
-        Empty list raises ValueError; PG doesn't accept empty VALUES().
+        An empty iterable raises ValueError; PG doesn't accept empty VALUES().
         """
-        if not objs:
+        # Materialise before the emptiness check: a generator object is
+        # truthy even when it yields nothing (#63.4).  The executor also
+        # iterates this list several times (column extraction, per-row
+        # render, per-row PK assignment).
+        materialised = list(objs)
+        if not materialised:
             raise ValueError("BULK_VALUES requires at least one object")
-        if self._obj is not None or self._kwargs:
+        # _values_set covers an argument-less VALUES(), which now means
+        # DEFAULT VALUES and must not be dropped silently either.
+        if self._obj is not None or self._kwargs or self._values_set:
             raise ValueError("INSERT cannot combine VALUES with BULK_VALUES")
         if self._select_source is not None:
             raise ValueError("INSERT cannot combine BULK_VALUES with SELECT")
-        # Materialise once so callers can pass any iterable; the executor
-        # iterates this list multiple times (column extraction + per-row
-        # render + per-row PK assignment).
-        self._bulk_objs = list(objs)
+        self._bulk_objs = materialised
         return self
 
     # ── ON CONFLICT clause ────────────────────────────────────────────
@@ -867,8 +880,9 @@ class InsertBuilder(_Builder):
     # DO_NOTHING() and DO_UPDATE(**fields) / DO_UPDATE_FROM_EXCLUDED(*cols).
     #
     # Target & action are accumulated separately on the builder so the
-    # method ordering is rigid: target first, then action.  The render
-    # path validates the combination at SQL-emission time.
+    # method ordering is rigid: target first, then action.  A target with
+    # no action can only be caught at render time (the action legitimately
+    # arrives after the target), so _render_insert raises on it (#63.2).
     #
     # Currently scoped to the single-row VALUES path.  BULK_VALUES +
     # ON_CONFLICT and INSERT…SELECT + ON_CONFLICT raise: PG accepts
@@ -995,7 +1009,12 @@ class InsertBuilder(_Builder):
         # No _check_table_source here: source is a SelectBuilder, not a
         # TableSource.  The executor's render path passes it through
         # SelectBuilder.render_sql to inline it as the row source.
-        if self._obj is not None or self._kwargs or self._bulk_objs is not None:
+        if (
+            self._obj is not None
+            or self._kwargs
+            or self._values_set
+            or self._bulk_objs is not None
+        ):
             raise ValueError("INSERT cannot combine SELECT with VALUES / BULK_VALUES")
         self._select_source = source
         self._select_columns = list(columns) if columns is not None else None

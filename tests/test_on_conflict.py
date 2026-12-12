@@ -5,10 +5,24 @@
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Annotated
+
 import pytest
 
 import cygnet
+from cygnet.annotations import AppKey
 from tests.conftest import Account, AccountTable, Event, EventTable, FakeDB
+
+
+@dataclasses.dataclass
+@cygnet.table("tk")
+class Counter:
+    id: Annotated[str, AppKey]
+    hits: int
+
+
+CounterTable = cygnet.Table(Counter)
 
 
 class TestOnConflictRender:
@@ -265,3 +279,127 @@ class TestOnConflictActionClobber:
             .DO_NOTHING()
         )
         assert "ON CONFLICT (email) DO NOTHING" in db.last_sql
+
+
+class TestDoUpdateRenderables:
+    """#63.1: a DO_UPDATE value that is an expression renders in place (as
+    UPDATE … SET does, ADR 0025) instead of being bound as a parameter."""
+
+    def test_expression_value_renders_in_place(self):
+        sql, params = (
+            cygnet.INSERT(FakeDB())
+            .INTO(CounterTable)
+            .VALUES(Counter("a", 1))
+            .ON_CONFLICT(CounterTable.id)
+            .DO_UPDATE(hits=CounterTable.hits + 1)
+            .sql()
+        )
+        assert sql == (
+            "INSERT INTO tk (id, hits) VALUES ($1, $2) "
+            "ON CONFLICT (id) DO UPDATE SET hits = tk.hits + $3"
+        )
+        assert params == ["a", 1, 1]
+
+    def test_column_value_renders_qualified(self):
+        sql, params = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT(AccountTable.email)
+            .DO_UPDATE(name=AccountTable.email, email="x")
+            .sql()
+        )
+        assert "DO UPDATE SET name = accounts.email, email = $3" in sql
+        assert params == ["n", "e", "x"]
+
+
+class TestOnConflictRequiresAction:
+    """#63.2: a conflict target with no action used to be dropped silently,
+    turning the statement into a plain INSERT."""
+
+    def test_column_target_without_action_raises(self):
+        b = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT(AccountTable.email)
+        )
+        with pytest.raises(ValueError, match="requires an action"):
+            b.sql()
+
+    async def test_constraint_target_without_action_raises_on_await(self):
+        db = FakeDB(rows=[(1,)])
+        with pytest.raises(ValueError, match="requires an action"):
+            await (
+                cygnet.INSERT(db)
+                .INTO(AccountTable)
+                .VALUES(Account(id=None, name="n", email="e"))
+                .ON_CONFLICT_CONSTRAINT("uq_accounts_email")
+            )
+        assert db.calls == []
+
+    def test_target_only_with_bulk_values_hits_bulk_guard(self):
+        b = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .BULK_VALUES([Account(id=None, name="n", email="e")])
+            .ON_CONFLICT(AccountTable.email)
+        )
+        with pytest.raises(ValueError, match="not yet supported"):
+            b.sql()
+
+    def test_target_only_with_select_hits_select_guard(self):
+        db = FakeDB()
+        source = cygnet.SELECT(db, AccountTable.name, AccountTable.email).FROM(
+            AccountTable
+        )
+        b = (
+            cygnet.INSERT(db)
+            .INTO(AccountTable)
+            .SELECT(source)
+            .ON_CONFLICT_CONSTRAINT("uq")
+        )
+        with pytest.raises(ValueError, match="not yet supported"):
+            b.sql()
+
+
+class TestOnConflictColumnsBelongToTarget:
+    """#63.3: conflict-target and EXCLUDED columns must come from the INTO
+    table; only their bare names are emitted, so a foreign column would
+    silently name some other column (or none)."""
+
+    def test_foreign_target_column_raises(self):
+        b = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT(EventTable.name)
+            .DO_NOTHING()
+        )
+        with pytest.raises(ValueError, match="ON_CONFLICT target column 'name'"):
+            b.sql()
+
+    def test_foreign_excluded_column_raises(self):
+        b = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT(AccountTable.email)
+            .DO_UPDATE_FROM_EXCLUDED(EventTable.name)
+        )
+        with pytest.raises(ValueError, match="DO_UPDATE_FROM_EXCLUDED column 'name'"):
+            b.sql()
+
+    def test_aliased_view_of_target_model_is_accepted(self):
+        # An alias shares the target's TableMeta; only the bare column name
+        # is emitted, so it names the right column.
+        a = AccountTable.AS("a")
+        sql, _ = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT(a.email)
+            .DO_UPDATE_FROM_EXCLUDED(a.name)
+            .sql()
+        )
+        assert "ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name" in sql

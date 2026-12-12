@@ -16,3 +16,8 @@ Not blockers; recorded so future work has the running list:
 - **OQ4.** Promote `cte._meta` / TableProxy duck-typed surface to a real `TableSourceProtocol` to remove the `# type: ignore` annotations.
 
 Full review at `docs/reviews/review-20260429-175335.md`.
+
+## Addendum (2026-12-12)
+
+OQ1 is resolved: the upsert `RETURNING` behaviour of `save()` is a deliberate
+choice, recorded in ADR 0037.
