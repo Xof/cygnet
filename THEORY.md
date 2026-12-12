@@ -269,6 +269,10 @@ detail.
   across the PG 14–18 matrix (ON CONFLICT semantics, RETURNING shape, jsonb
   adapters, lock contention can only be checked against a real planner); benchmarks
   are advisory and never block merge (runner noise would create false positives);
+  CI itself is dispatch-only — run by hand after a block of work lands, because work
+  lands as stacks of small PRs and per-PR runs were tested against code the next
+  merge was about to supersede, so no check gates a merge and the local `just check`
+  is the pre-push gate;
   cross-ORM comparison exists so "fast" has a referent.
 
 Decisions consciously *deferred* (not bugs — ADR "Trade-offs explicitly deferred"):
@@ -393,7 +397,9 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   means changing both `proxy.py` and `cte.py` in lockstep.
 - **Foreign keys are validated eagerly at introspection time, and only ever target a
   PK.** When `meta` sees a `ForeignKey` it enforces three rules — the target is a
-  dataclass with a Cygnet PK, no field is both PK and FK, and the FK field's Python
+  dataclass class (checked at the call site, before the target's own `TableMeta` is
+  built, so a non-class target fails with an error naming the model and field and
+  never enters the metadata cache) with a Cygnet PK, no field is both PK and FK, and the FK field's Python
   type equals the target PK's type — the FK analogue of the `S1`–`S4` fail-loud rails.
   Because a FK always points at the referenced class's primary key (never an arbitrary
   column), `follow()` and the auto-generated `FOLLOW` ON-condition can assume a single

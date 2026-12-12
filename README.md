@@ -1136,6 +1136,11 @@ just test-all        # full suite including integration (requires Docker)
 just pg-psql         # open psql against the test container
 ```
 
+CI does not run on push or pull request. Run `just check` before pushing;
+the full pipeline (unit tests, integration tests on PostgreSQL 14–18, build,
+audit, benchmarks) is dispatched by hand — `gh workflow run ci.yml --ref main`
+after a block of work lands, or `--ref <branch>` to check a branch first.
+
 ## Benchmarks
 
 The `bench/` suite tracks Cygnet's performance over time (advisory in
