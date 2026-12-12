@@ -1,9 +1,20 @@
 name: CI
 
+# CI is dispatched by hand, not triggered by pushes or pull requests.
+# Work lands here as stacks of small PRs merged one after another; with
+# push + pull_request triggers each PR cost two full matrix runs (one on
+# the PR, one on the merge to main) against code that the next merge was
+# about to supersede.  The pipeline is instead run once, after a block of
+# work has landed, or on a branch when a result is wanted before merging:
+#
+#     gh workflow run ci.yml --ref main
+#     gh workflow run ci.yml --ref my-branch
+#
+# The consequence to keep in mind: a green check on a PR is NOT implied.
+# Nothing gates a merge automatically, so the local pre-push check
+# (`just check`) and the post-landing dispatch are the two gates.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
   # Weekly audit run (S17).  Monday 04:00 UTC is a low-contention slot
   # — post-weekend, before East-Coast business hours — so CVE findings
   # land in inboxes before any reviewer is on shift.  The audit job
@@ -30,8 +41,8 @@ jobs:
     name: Unit tests — Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     # Skip on the weekly schedule (audit-only trigger — see top-level
-    # `on:`).  Code hasn't changed since the last push, so re-running
-    # unit tests would be pure CI cost.
+    # `on:`).  The cron exists for the dependency audit; test runs are
+    # dispatched by hand when there is new code to test.
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
@@ -165,8 +176,9 @@ jobs:
 
   # ── Dependency audit ──────────────────────────────────────────────────────
   # pip-audit scans installed dependencies (psycopg[binary] and dev tools)
-  # against the PyPI Advisory Database.  Runs on every push/PR so a CVE
-  # surface is caught before release.  Non-blocking exit so an advisory
+  # against the PyPI Advisory Database.  Runs on every dispatch and on the
+  # weekly schedule so a CVE surface is caught before release.
+  # Non-blocking exit so an advisory
   # doesn't immediately wedge unrelated PRs — review the job log instead.
 
   audit:
@@ -203,8 +215,8 @@ jobs:
   # Runs the perf suite against a fresh PG instance and uploads the
   # JSON output as an artifact.  Advisory-only: a regression doesn't
   # block merge — the artifact (and the in-job summary table) are the
-  # signal.  PR comparisons against main's baseline are a separate
-  # follow-up; today the artifact is the source of truth.
+  # signal.  A run dispatched on a branch other than main additionally
+  # diffs against main's last artifact (see the comparison steps below).
 
   bench:
     name: Benchmarks (advisory)
@@ -259,16 +271,19 @@ jobs:
             uv run python -m bench._summary bench-result.json >> $GITHUB_STEP_SUMMARY
           fi
 
-      # ── PR-only: pull main's last bench artifact and diff ──────────────
-      # On pull_request events, fetch the most recent successful main-branch
-      # bench-results artifact and emit a per-benchmark delta against the
-      # current run.  Graceful when the baseline is missing (first PR after
+      # ── Branch runs only: pull main's last bench artifact and diff ─────
+      # When the run was dispatched on a ref other than main, fetch the most
+      # recent successful main-branch bench-results artifact and emit a
+      # per-benchmark delta against the current run.  (This was keyed on the
+      # pull_request event before CI became dispatch-only; the ref test is
+      # the equivalent question — "is this run a candidate, not the
+      # baseline?" — for a manually dispatched run.)  Graceful when the baseline is missing (first PR after
       # a fresh repo, retention expired, etc.) — the `|| true` guarantees
       # the step doesn't fail the job, in keeping with the advisory-only
       # contract.
 
-      - name: Download main baseline (PR only)
-        if: github.event_name == 'pull_request'
+      - name: Download main baseline (branch runs only)
+        if: github.ref != 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -286,8 +301,8 @@ jobs:
               || echo "no baseline artifact found"
           fi
 
-      - name: Compare against baseline (PR only)
-        if: github.event_name == 'pull_request'
+      - name: Compare against baseline (branch runs only)
+        if: github.ref != 'refs/heads/main'
         run: |
           if [ -f baseline/bench-result.json ] && [ -f bench-result.json ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
