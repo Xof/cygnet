@@ -13,6 +13,7 @@ import enum
 import runpy
 import sys
 import types
+import warnings
 from typing import Annotated, Protocol
 
 import pytest
@@ -225,11 +226,21 @@ class TestMain:
         assert exc.value.code == 2
         assert "python -m cygnet.stubs" in capsys.readouterr().err
 
-    def test_run_as_main_module(self, monkeypatch, capsys):
+    # runpy warns "found in sys.modules" only when cygnet.stubs was imported
+    # before it runs, which depends on test-module import order rather than on
+    # anything cygnet does.  The warning is therefore tolerated, never required,
+    # and both import states are exercised so a test that demands it fails.
+    @pytest.mark.parametrize("preimported", [True, False], ids=["warm", "cold"])
+    def test_run_as_main_module(self, monkeypatch, capsys, preimported):
         # Executes the `if __name__ == "__main__"` guard for real; the exit
         # status of _main() reaches the shell through SystemExit.
+        if not preimported:
+            monkeypatch.delitem(sys.modules, "cygnet.stubs", raising=False)
         monkeypatch.setattr(sys, "argv", ["cygnet.stubs", "tests.conftest"])
-        with pytest.warns(RuntimeWarning, match="found in sys.modules"):
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=".*found in sys.modules", category=RuntimeWarning
+            )
             with pytest.raises(SystemExit) as exc:
                 runpy.run_module("cygnet.stubs", run_name="__main__")
         assert exc.value.code == 0

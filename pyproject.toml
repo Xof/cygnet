@@ -24,6 +24,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Framework :: AsyncIO",
 ]
@@ -95,6 +96,12 @@ markers = [
     "integration: requires a live PostgreSQL instance (set CYGNET_TEST_DSN)",
     "bench: micro/macro benchmark; collected only with --benchmark-only",
 ]
+
+[tool.coverage.run]
+# Store file paths relative to the project root so data files written by
+# separate CI jobs (and any local run) combine into one report; with absolute
+# paths, combine depends on every job sharing the same checkout directory.
+relative_files = true
 
 [tool.ruff]
 target-version = "py312"

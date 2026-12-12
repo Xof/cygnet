@@ -38,9 +38,13 @@ edge) and `predicate.__invert__` → `expression.PrefixOp` (the reverse of
 | `stubs.py` | `python -m cygnet.stubs` codegen for IDE autocomplete | — |
 | `py.typed` | PEP 561 typed-library marker | — |
 
-Tests: `tests/` unit suite against `tests/conftest.py:FakeDB` (no DB);
-`tests/integration/` real-PG round-trips (CI matrix PG 14–18); `bench/` advisory
-pytest-benchmark + cross-ORM comparison.
+Tests: `tests/` unit suite against `tests/conftest.py:FakeDB` (no DB; CI matrix
+Python 3.12–3.14); `tests/integration/` real-PG round-trips (CI matrix PG 14–18 on
+3.12, plus PG 18 on 3.14); `bench/` advisory pytest-benchmark + cross-ORM comparison.
+CI coverage is combined across all unit and integration legs by the `coverage` job
+(report-only, job summary; no Codecov) — `psycopg_db.py` is covered only by
+integration, so a unit-only run shows it at 0%. `.python-version` pins local runs to 3.12, the
+floor, so lazy annotations on 3.14 cannot hide a 3.12 break.
 
 **CI is dispatch-only.** `.github/workflows/ci.yml` has no `push`/`pull_request`
 trigger — only `workflow_dispatch` plus a weekly cron that runs just the dependency
