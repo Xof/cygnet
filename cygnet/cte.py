@@ -157,6 +157,12 @@ class CTE:
         return self._name
 
     @property
+    def sql_table(self) -> str:
+        # CTE names are emitted as given everywhere (WITH, FROM, column
+        # qualifiers), so no quoting is needed for them to agree.
+        return self._name
+
+    @property
     def fields(self) -> list[_PseudoField]:
         # Rebuilt on every access — cheap (small list, frozen dataclass)
         # and avoids having to invalidate a cached list if _cols ever
@@ -258,6 +264,12 @@ class RecursiveCTE:
 
     @property
     def table_name(self) -> str:
+        return self._name
+
+    @property
+    def sql_table(self) -> str:
+        # CTE names are emitted as given everywhere (WITH, FROM, column
+        # qualifiers), so no quoting is needed for them to agree.
         return self._name
 
     @property

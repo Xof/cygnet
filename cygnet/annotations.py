@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .ident import check_not_prequoted, quote_table_name
+
 
 # Frozen so the two module-level singletons below (DBKey / AppKey) are
 # hashable and safely shared across all dataclass annotations without
@@ -52,6 +54,11 @@ def Column(name: str) -> _Column:  # noqa: N802
     # Factory function so users write Column("col") rather than _Column("col").
     # The leading underscore on the class signals that it's internal; only
     # this function and the two PK singletons above are public API.
+    # Empty is rejected here, at the model definition, because it used to be
+    # silently treated as "no override" and hid typos (#56).
+    if not name:
+        raise ValueError("Column() name must not be empty")
+    check_not_prequoted(name, "Column() name")
     return _Column(name=name)
 
 
@@ -85,6 +92,10 @@ def table(name: str) -> Any:
     # Ordering note: @cygnet.table must be applied to a class that is already
     # (or will be) a dataclass; the stamp survives @dataclass either way
     # because @dataclass mutates the class in place rather than wrapping it.
+    # Validated eagerly (#56) so an empty, pre-quoted, or empty-dotted-part
+    # name fails at the decorator rather than at the first query.
+    quote_table_name(name)
+
     def decorator(cls: Any) -> Any:
         cls.__cygnet_table__ = name
         return cls

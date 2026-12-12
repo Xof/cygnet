@@ -49,6 +49,7 @@ from typing import Any
 
 from .annotations import DBKey
 from .cte import Lateral, RecursiveCTE
+from .ident import quote_ident
 from .predicate import _All
 from .proxy import ColumnProxy, TableProxy
 
@@ -100,8 +101,8 @@ class Executor:
         else:
             cls._defaults_cache.pop(db, None)
 
-    async def _get_defaulted_columns(self, table_name: str) -> frozenset[str]:
-        """Return the cached set of columns on ``table_name`` that carry a
+    async def _get_defaulted_columns(self, meta: Any) -> frozenset[str]:
+        """Return the cached set of columns on ``meta``'s table that carry a
         DEFAULT clause in the schema.  Returns an empty frozenset for db
         adapters that don't implement the optional ``column_defaults``
         protocol method (FakeDB and any consumer-supplied adapter that
@@ -117,6 +118,11 @@ class Executor:
         """
         if not hasattr(self._db, "column_defaults"):
             return frozenset()
+        # The adapter gets the quoted name (#56): to_regclass parses its
+        # argument as SQL, so a raw "My Table" resolves to NULL and a raw
+        # "MixedT" folds to mixedt.  The cache stays keyed on the raw name.
+        table_name = meta.table_name
+        sql_table = meta.sql_table
         # setdefault is the atomic "get-or-create" that closes the race
         # window the previous get-then-set pattern carried: two tasks
         # could both see `per_table is None`, each construct a fresh
@@ -133,11 +139,11 @@ class Executor:
         try:
             per_table = self._defaults_cache.setdefault(self._db, {})
         except TypeError:
-            return frozenset(await self._db.column_defaults(table_name))
+            return frozenset(await self._db.column_defaults(sql_table))
         cached = per_table.get(table_name)
         if cached is not None:
             return cached
-        result = frozenset(await self._db.column_defaults(table_name))
+        result = frozenset(await self._db.column_defaults(sql_table))
         per_table[table_name] = result
         return result
 
@@ -256,7 +262,7 @@ class Executor:
                         )
                     anchor_sql = self._render_select(c.anchor, params)
                     step_sql = self._render_select(c.step, params)
-                    cols = ", ".join(c._cols)
+                    cols = ", ".join(quote_ident(col) for col in c._cols)
                     parts.append(
                         f"{c._name}({cols}) AS ({anchor_sql} UNION ALL {step_sql})"
                     )
@@ -287,10 +293,13 @@ class Executor:
             assert b._table is not None
             table = b._table._meta
             from_name = b._table._sql_name
-            cols = ", ".join(f"{from_name}.{f.column_name}" for f in table.fields)
+            cols = ", ".join(
+                f"{from_name}.{quote_ident(f.column_name)}" for f in table.fields
+            )
             for _kind, jt, _on in b._joins:
                 cols += ", " + ", ".join(
-                    f"{jt._sql_name}.{f.column_name}" for f in jt._meta.fields
+                    f"{jt._sql_name}.{quote_ident(f.column_name)}"
+                    for f in jt._meta.fields
                 )
 
         # DISTINCT goes immediately after SELECT, before the column list.
@@ -311,7 +320,7 @@ class Executor:
         # SQL.
         if has_from:
             assert b._table is not None
-            from_clause = b._table._meta.table_name
+            from_clause = b._table._meta.sql_table
             if b._table._alias:
                 from_clause += f" AS {b._table._alias}"
             sql += f" FROM {from_clause}"
@@ -335,7 +344,7 @@ class Executor:
                     sql += f" {kind} JOIN LATERAL ({inner_sql}) {jt._name} ON {on_sql}"
                 else:
                     on_sql = on_pred.render_sql(params)
-                    join_clause = jt._meta.table_name
+                    join_clause = jt._meta.sql_table
                     if jt._alias:
                         join_clause += f" AS {jt._alias}"
                     sql += f" {kind} JOIN {join_clause} ON {on_sql}"
@@ -639,13 +648,15 @@ class Executor:
         columns, omitted = self._extract_insert_fields(
             meta, kwargs, params, defaulted_columns
         )
-        col_sql = ", ".join(columns)
+        # `columns` stays raw (it is compared against raw names elsewhere);
+        # quote only when rendering.
+        col_sql = ", ".join(quote_ident(c) for c in columns)
         # Placeholders are $1..$N in the same order as `columns`, because
         # _extract_insert_fields appends to params in that same order.
         # INSERT never shares params with other clauses, so starting at $1
         # is always correct here.
         val_sql = ", ".join(f"${i + 1}" for i in range(len(columns)))
-        sql = f"INSERT INTO {meta.table_name} ({col_sql}) VALUES ({val_sql})"
+        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES ({val_sql})"
 
         # ON CONFLICT clause emits between VALUES and RETURNING.  The
         # action's own params (DO UPDATE SET kwarg values) are appended
@@ -661,8 +672,8 @@ class Executor:
         # _extract_insert_fields' iteration order).
         returning_cols: list[str] = []
         if meta.pk and meta.pk.primary_key == DBKey:
-            returning_cols.append(meta.pk.column_name)
-        returning_cols.extend(f.column_name for f in omitted)
+            returning_cols.append(quote_ident(meta.pk.column_name))
+        returning_cols.extend(quote_ident(f.column_name) for f in omitted)
         if returning_cols:
             sql += f" RETURNING {', '.join(returning_cols)}"
 
@@ -691,7 +702,7 @@ class Executor:
             target_cols: list[str] = []
             for c in spec.target:
                 if isinstance(c, ColumnProxy):
-                    target_cols.append(c._field.column_name)
+                    target_cols.append(quote_ident(c._field.column_name))
                 else:
                     raise TypeError(
                         f"ON_CONFLICT target must be a ColumnProxy, "
@@ -714,7 +725,7 @@ class Executor:
                             f"DO_UPDATE_FROM_EXCLUDED target must be "
                             f"ColumnProxy, got {type(c).__name__}"
                         )
-                    name = c._field.column_name
+                    name = quote_ident(c._field.column_name)
                     set_parts.append(f"{name} = EXCLUDED.{name}")
                 parts.append(f"DO UPDATE SET {', '.join(set_parts)}")
             else:
@@ -733,7 +744,9 @@ class Executor:
                 for f in meta.fields:
                     if f.attr_name in fields:
                         params.append(fields[f.attr_name])
-                        set_parts.append(f"{f.column_name} = ${len(params)}")
+                        set_parts.append(
+                            f"{quote_ident(f.column_name)} = ${len(params)}"
+                        )
                 parts.append(f"DO UPDATE SET {', '.join(set_parts)}")
         return " ".join(parts)
 
@@ -779,10 +792,10 @@ class Executor:
         # no params of its own.
         params: list[Any] = []
         inner_sql = self._render_select(source, params)
-        col_sql = ", ".join(columns)
-        sql = f"INSERT INTO {meta.table_name} ({col_sql}) {inner_sql}"
+        col_sql = ", ".join(quote_ident(c) for c in columns)
+        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) {inner_sql}"
         if meta.pk and meta.pk.primary_key == DBKey:
-            sql += f" RETURNING {meta.pk.column_name}"
+            sql += f" RETURNING {quote_ident(meta.pk.column_name)}"
         return sql, params
 
     def _render_bulk_insert(self, b: Any, meta: Any) -> tuple[str, list[Any]]:
@@ -869,12 +882,10 @@ class Executor:
             row_tuples.append(
                 "(" + ", ".join(f"${start + j + 1}" for j in range(per_row)) + ")"
             )
-        col_sql = ", ".join(columns)
-        sql = (
-            f"INSERT INTO {meta.table_name} ({col_sql}) VALUES {', '.join(row_tuples)}"
-        )
+        col_sql = ", ".join(quote_ident(c) for c in columns)
+        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES {', '.join(row_tuples)}"
         if meta.pk and meta.pk.primary_key == DBKey:
-            sql += f" RETURNING {meta.pk.column_name}"
+            sql += f" RETURNING {quote_ident(meta.pk.column_name)}"
         return sql, params
 
     async def run_insert(self, b: Any) -> Any:
@@ -888,7 +899,7 @@ class Executor:
         # raise its more-informative ValueError.
         defaulted: frozenset[str] = frozenset()
         if b._table is not None and b._select_source is None and b._bulk_objs is None:
-            defaulted = await self._get_defaulted_columns(b._table._meta.table_name)
+            defaulted = await self._get_defaulted_columns(b._table._meta)
 
         sql, params, omitted = self._render_insert(b, defaulted)
         meta = b._table._meta
@@ -1114,12 +1125,12 @@ class Executor:
         # None-valued fields whose column has a non-NULL DEFAULT, and
         # extend RETURNING to fetch the DB-generated values back onto
         # the in-memory object.
-        defaulted = await self._get_defaulted_columns(meta.table_name)
+        defaulted = await self._get_defaulted_columns(meta)
         columns, omitted = self._extract_insert_fields(meta, kwargs, params, defaulted)
 
-        col_sql = ", ".join(columns)
+        col_sql = ", ".join(quote_ident(c) for c in columns)
         val_sql = ", ".join(f"${i + 1}" for i in range(len(columns)))
-        sql = f"INSERT INTO {meta.table_name} ({col_sql}) VALUES ({val_sql})"
+        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES ({val_sql})"
 
         # RETURNING shape mirrors run_insert: pk (when DBKey), then
         # omitted-default fields in declaration order.  AppKey + omitted
@@ -1127,8 +1138,8 @@ class Executor:
         # but doesn't include the PK (the app supplied it on input).
         returning_cols: list[str] = []
         if meta.pk and meta.pk.primary_key == DBKey:
-            returning_cols.append(meta.pk.column_name)
-        returning_cols.extend(f.column_name for f in omitted)
+            returning_cols.append(quote_ident(meta.pk.column_name))
+        returning_cols.extend(quote_ident(f.column_name) for f in omitted)
 
         if returning_cols:
             sql += f" RETURNING {', '.join(returning_cols)}"
@@ -1218,7 +1229,7 @@ class Executor:
                 else:
                     params.append(value)
                     rhs = f"${len(params)}"
-                set_clauses.append(f"{f.column_name} = {rhs}")
+                set_clauses.append(f"{quote_ident(f.column_name)} = {rhs}")
 
         # An empty SET is always a bug — UPDATE(db).SET(T) with no object
         # and no kwargs would emit invalid SQL, and silently no-opping was
@@ -1227,7 +1238,7 @@ class Executor:
         if not set_clauses:
             raise ValueError("UPDATE SET requires at least one field")
 
-        sql = f"UPDATE {meta.table_name} SET {', '.join(set_clauses)}"
+        sql = f"UPDATE {meta.sql_table} SET {', '.join(set_clauses)}"
 
         # UPDATE … FROM other_tables: PG-specific extension for join-like
         # updates where the SET values reference columns from another
@@ -1237,7 +1248,7 @@ class Executor:
         if b._from_tables:
             from_parts: list[str] = []
             for t in b._from_tables:
-                tname = t._meta.table_name
+                tname = t._meta.sql_table
                 # Honor aliases the same way SelectBuilder does.
                 if getattr(t, "_alias", None):
                     tname += f" AS {t._alias}"
@@ -1282,13 +1293,13 @@ class Executor:
         meta = b._table._meta
         # WHERE is mandatory for DELETE (safety rail).
         checked = self._check_predicates(b._predicates, "DELETE")
-        sql = f"DELETE FROM {meta.table_name}"
+        sql = f"DELETE FROM {meta.sql_table}"
         # USING other_tables: PG-specific extension.  Emitted between
         # FROM and WHERE; the join condition lives in WHERE itself.
         if b._using_tables:
             using_parts: list[str] = []
             for t in b._using_tables:
-                tname = t._meta.table_name
+                tname = t._meta.sql_table
                 if getattr(t, "_alias", None):
                     tname += f" AS {t._alias}"
                 using_parts.append(tname)
@@ -1372,7 +1383,7 @@ class Executor:
         # PK is known to be non-None at this point (we just checked).
         params: list[Any] = []
         kwargs = {f.attr_name: getattr(obj, f.attr_name) for f in meta.fields}
-        defaulted = await self._get_defaulted_columns(meta.table_name)
+        defaulted = await self._get_defaulted_columns(meta)
         columns, omitted = self._extract_insert_fields(meta, kwargs, params, defaulted)
 
         placeholders = [f"${i + 1}" for i in range(len(columns))]
@@ -1383,20 +1394,23 @@ class Executor:
         # must NOT be touched on conflict (otherwise the existing row's
         # DEFAULT value would be clobbered to whatever EXCLUDED reads
         # for the omitted slot, which defeats the omission).
+        # Compare raw names, render quoted ones.
+        pk_sql = quote_ident(meta.pk.column_name)
         set_clauses = [
-            f"{cn} = EXCLUDED.{cn}" for cn in columns if cn != meta.pk.column_name
+            f"{q} = EXCLUDED.{q}"
+            for q in (quote_ident(cn) for cn in columns if cn != meta.pk.column_name)
         ]
         if not set_clauses:
             # Pure-PK model or every non-PK field was DEFAULT-omitted.
             # PG requires at least one SET clause; assigning the PK to
             # its EXCLUDED value is a syntactically valid no-op.
-            set_clauses = [f"{meta.pk.column_name} = EXCLUDED.{meta.pk.column_name}"]
+            set_clauses = [f"{pk_sql} = EXCLUDED.{pk_sql}"]
 
         sql = (
-            f"INSERT INTO {meta.table_name} "
-            f"({', '.join(columns)}) "
+            f"INSERT INTO {meta.sql_table} "
+            f"({', '.join(quote_ident(c) for c in columns)}) "
             f"VALUES ({', '.join(placeholders)}) "
-            f"ON CONFLICT ({meta.pk.column_name}) DO UPDATE SET "
+            f"ON CONFLICT ({pk_sql}) DO UPDATE SET "
             f"{', '.join(set_clauses)}"
         )
 
@@ -1407,7 +1421,7 @@ class Executor:
             # ON CONFLICT DO UPDATE … RETURNING — whether the row was
             # newly inserted or updated.  None would indicate a driver
             # bug.
-            returning_cols = [meta.pk.column_name] + [f.column_name for f in omitted]
+            returning_cols = [pk_sql] + [quote_ident(f.column_name) for f in omitted]
             sql += f" RETURNING {', '.join(returning_cols)}"
             row = await self._db.execute_one(sql, params)
             if row is None:

@@ -103,6 +103,10 @@ class MetaProtocol(Protocol):
     @property
     def table_name(self) -> str: ...
 
+    # The table name as emitted in FROM / JOIN / DML (quoted where needed).
+    @property
+    def sql_table(self) -> str: ...
+
     @property
     def fields(self) -> Sequence[FieldLike]: ...
 
@@ -180,7 +184,10 @@ class DBAdapter(Protocol):
     - ``async column_defaults(table_name) -> set[str]`` — return the
       set of columns on ``table_name`` carrying a non-NULL DEFAULT.
       Without it, Cygnet falls back to the historical "emit every
-      field including NULL" INSERT codegen.
+      field including NULL" INSERT codegen.  ``table_name`` is the
+      rendered SQL form (double-quoted where needed, e.g. ``"My Table"``),
+      so it can be passed straight to ``to_regclass``; the returned
+      names must be raw column names (``pg_attribute.attname``).
 
     ``@runtime_checkable`` means ``isinstance(my_adapter, DBAdapter)``
     works for "is my adapter shaped right?" checks — useful for

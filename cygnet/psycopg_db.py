@@ -148,6 +148,11 @@ class PsycopgDB:
         opt-in keeps test fakes simple and protects custom adapters that
         don't have a notion of schema introspection.
 
+        ``table_name`` arrives already quoted where needed (the executor
+        passes ``TableMeta.sql_table``), which is what lets ``to_regclass``
+        resolve mixed-case and space-containing names instead of folding
+        them or returning NULL (#56).
+
         Resolves the unqualified table name through PG's own search_path
         logic via ``to_regclass($1)``, so two tables with the same name
         in different schemas (``s1.events`` / ``s2.events``) are

@@ -963,6 +963,22 @@ async with cygnet.transaction(db) as tx:
 | `cygnet.ForeignKey(Target)` | Mark a field as a foreign key referencing `Target`'s primary key. Enables `FOLLOW` / `LEFT_FOLLOW` join sugar and `cygnet.follow()`. Composite PKs are not supported. |
 | `@cygnet.table("table_name")` | Override the table name for a dataclass (default: `classname.lower() + "s"`). |
 
+Column and table names are double-quoted in the generated SQL whenever
+PostgreSQL would not read them back unchanged: anything that is not
+lowercase `[a-z_][a-z0-9_]*`, and every PostgreSQL 18 reserved, column-name
+or type/function-name keyword (`order`, `user`, `time`, `left`). This is
+the same rule as PostgreSQL's `quote_ident()`: unreserved keywords such as
+`name` or `value`, and ordinary snake_case names, are emitted bare. So `Column("order")`,
+`Column("MixedCase")`, `@cygnet.table("order")` and
+`@cygnet.table("My Table")` all work, and quoted names are case-sensitive as
+written: `Column("MixedCase")` matches only a column created as
+`"MixedCase"`, and a mixed-case attribute name used as the default column
+name no longer folds to lowercase. `@cygnet.table` splits on `.` to allow a
+schema (`"public.users"`), so a table name cannot contain a literal dot.
+Pass names bare: an empty name or an already-quoted name
+(`Column('"order"')`, `@cygnet.table('"Users"')`) raises `ValueError` at
+definition time.
+
 ## The db object
 
 CYGNET does not manage connections. Pass any object that conforms to
