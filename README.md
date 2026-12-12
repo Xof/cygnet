@@ -1160,16 +1160,18 @@ Three layers of measurement, each focused on a different cost:
 - **`bench/test_e2e.py`** — real PG via `PsycopgDB`. Total wall time
   including round-trip.
 
-CI runs all three on every push and PR, uploads the JSON as an
-artifact, and posts a summary table in the job output. Regressions are
+CI runs all three whenever the pipeline is dispatched, uploads the JSON
+as an artifact, and posts a summary table in the job output. (The
+pipeline is run by hand — `gh workflow run ci.yml --ref <branch>` —
+rather than on every push or PR.) Regressions are
 informational; the job is `continue-on-error: true` so a noisy
 benchmark never wedges merging.
 
-On `pull_request` events, the bench job additionally downloads main's
+When dispatched on a branch other than `main`, the bench job additionally downloads main's
 last successful `bench-results` artifact and renders a per-benchmark
 delta table in the same step summary. Slowdowns greater than 15%
 appear bold; runner-noise-sized changes (±10%) stay plain text. The
-comparison gracefully no-ops when no baseline exists yet (first PR
+comparison gracefully no-ops when no baseline exists yet (first run
 after a fresh repo, expired retention, etc.).
 
 ### Cross-ORM comparison
