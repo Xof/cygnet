@@ -6,7 +6,7 @@ from typing import Annotated
 import pytest
 
 import cygnet
-from cygnet.annotations import DBKey
+from cygnet.annotations import AppKey, DBKey
 from tests.conftest import (
     Account,
     AccountTable,
@@ -47,8 +47,123 @@ def test_init_false_field_falls_back_to_kwargs():
         name: str
         computed: str = dataclasses.field(default="x", init=False)
 
-    # Not constructible on either path; we only assert the gate picks fallback.
-    assert cygnet.Table(HasInitFalse)._meta.row_builder.__name__ == "_build_kwargs"
+    builder = cygnet.Table(HasInitFalse)._meta.row_builder
+    assert builder.__name__ == "_build_kwargs"
+    # #66.1: init=False fields are not constructor parameters, so they are set
+    # after construction; the stored value wins over the field default.
+    obj = builder((1, "Ann", "stored"))
+    assert (obj.id, obj.name, obj.computed) == (1, "Ann", "stored")
+
+
+def test_init_false_row_value_overrides_post_init():
+    # __post_init__ runs during construction; the row is the truth afterwards.
+    @dataclasses.dataclass
+    class Derived:
+        id: Annotated[int, DBKey]
+        name: str
+        upper: str = dataclasses.field(init=False)
+
+        def __post_init__(self) -> None:
+            self.upper = self.name.upper()
+
+    obj = cygnet.Table(Derived)._meta.row_builder((1, "ann", "FROM-DB"))
+    assert obj.upper == "FROM-DB"
+
+
+def test_init_false_on_frozen_slots_model_hydrates():
+    # object.__setattr__ is what makes the post-construction assignment work
+    # on frozen and slotted classes alike.
+    @dataclasses.dataclass(frozen=True, slots=True)
+    class FrozenSlots:
+        id: Annotated[str, AppKey]
+        name: str
+        computed: str = dataclasses.field(default="x", init=False)
+
+    obj = cygnet.Table(FrozenSlots)._meta.row_builder(("k1", "Ann", "stored"))
+    assert (obj.id, obj.name, obj.computed) == ("k1", "Ann", "stored")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        obj.name = "changed"  # type: ignore[misc]
+
+
+def test_init_false_with_kw_only_hydrates():
+    @dataclasses.dataclass
+    class Mixed:
+        id: Annotated[int, DBKey]
+        label: str = dataclasses.field(kw_only=True)
+        computed: int = dataclasses.field(default=0, init=False)
+
+    obj = cygnet.Table(Mixed)._meta.row_builder((1, "hi", 42))
+    assert (obj.id, obj.label, obj.computed) == (1, "hi", 42)
+
+
+async def test_init_false_model_round_trips_through_select():
+    @dataclasses.dataclass
+    class Note:
+        id: Annotated[int, DBKey]
+        body: str
+        stamp: str = dataclasses.field(default="", init=False)
+
+    NT = cygnet.Table(Note)
+    db = FakeDB(rows=[(7, "hello", "2026-12-12")])
+    (note,) = await cygnet.SELECT(db).FROM(NT)
+    assert db.last_sql == "SELECT notes.id, notes.body, notes.stamp FROM notes"
+    assert (note.id, note.body, note.stamp) == (7, "hello", "2026-12-12")
+
+
+@pytest.mark.parametrize("row", [(1,), (1, "hi", "x", "extra")])
+def test_init_false_builder_rejects_arity_mismatch(row):
+    @dataclasses.dataclass
+    class HasInitFalse:
+        id: Annotated[int, DBKey]
+        name: str
+        computed: str = dataclasses.field(default="x", init=False)
+
+    with pytest.raises(ValueError):
+        cygnet.Table(HasInitFalse)._meta.row_builder(row)
+
+
+def test_initvar_with_default_hydrates():
+    @dataclasses.dataclass
+    class WithSeed:
+        id: Annotated[int, DBKey]
+        name: str
+        seed: dataclasses.InitVar[int] = 0
+
+    obj = cygnet.Table(WithSeed)._meta.row_builder((1, "Ann"))
+    assert (obj.id, obj.name) == (1, "Ann")
+
+
+class _InitVarMixin:
+    # Not a dataclass: get_type_hints still reports this annotation on
+    # subclasses, but it is neither a field nor a constructor parameter.
+    seed: dataclasses.InitVar[int]
+
+
+def test_initvar_annotation_on_non_dataclass_base_ignored():
+    @dataclasses.dataclass
+    class OnMixin(_InitVarMixin):
+        id: Annotated[int, DBKey]
+        name: str
+
+    meta = cygnet.Table(OnMixin)._meta
+    assert [f.attr_name for f in meta.fields] == ["id", "name"]
+    assert meta.row_builder((1, "Ann")) == OnMixin(1, "Ann")
+
+
+def test_initvar_without_default_rejected_at_introspection():
+    # #66.1: no column can supply a required InitVar, so such a model could be
+    # written but never read back; it is rejected when the model is mapped.
+    from cygnet.meta import _cache
+
+    @dataclasses.dataclass
+    class NeedsSeed:
+        id: Annotated[int, DBKey]
+        name: str
+        seed: dataclasses.InitVar[int]
+
+    with pytest.raises(TypeError, match=r"NeedsSeed\.seed: InitVar without a default"):
+        cygnet.Table(NeedsSeed)
+    assert NeedsSeed not in _cache
 
 
 @pytest.mark.parametrize(

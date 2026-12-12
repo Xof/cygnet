@@ -163,12 +163,15 @@ convention. Because `meta.fields` is declaration order and `_render_select` emit
 columns in that same order, the Nth row element already lines up with the Nth
 constructor parameter — so for a standard dataclass, `cls(*row)` is correct and ~5.5×
 faster than `cls(**dict(...))` (`docs/specs/2026-06-22-positional-hydration-design.md`).
-`TableMeta.__init__` decides this *once*: `_make_row_builder` compares the
+`TableMeta`'s build decides this *once*: `_make_row_builder` compares the
 constructor's signature against `meta.fields` and stores a `row_builder` that is
 either the positional `cls(*row)` or a kwargs fallback. The fallback exists for the
 shapes positional construction can't serve — `kw_only=True` fields (keyword-only
 parameters) and `field(init=False)` (absent from the signature) — detected from the
-signature, never guessed. Its one prerequisite is that `meta.fields` hold *exactly*
+signature, never guessed. For init=False fields the fallback constructs from the
+init=True columns and then `object.__setattr__`s the rest, so `__post_init__` runs
+first and the stored value wins; an `InitVar` without a default is rejected when the
+model is introspected, because no column could ever supply it. Its one prerequisite is that `meta.fields` hold *exactly*
 the constructor's parameters: a sibling fix made `_introspect_fields` exclude
 `ClassVar`, `InitVar`, and the bare `KW_ONLY` sentinel, which otherwise leaked into
 `fields` and would have shifted the positional map by a column. Hydration is the only

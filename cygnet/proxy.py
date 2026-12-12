@@ -19,10 +19,11 @@
 from __future__ import annotations
 
 import weakref
+from collections.abc import Iterable
 from typing import Any
 
 from .expression import FieldLike, TableSourceProtocol
-from .meta import TableMeta
+from .meta import _BUILD_LOCK, TableMeta
 from .predicate import _InfixOps
 
 
@@ -81,63 +82,104 @@ _proxy_cache: weakref.WeakValueDictionary[type, TableProxy[Any]] = (
 )
 
 
+def check_reserved_names(
+    owner: str, names: Iterable[str], surface: type, instance_attrs: frozenset[str]
+) -> None:
+    """Reject column names that would collide with a table source's internals.
+
+    Table sources (TableProxy here; CTE-like sources may reuse this) expose
+    columns as plain attributes stamped by setattr, so a column named like one
+    of the source's own attributes either overwrites internal state or shadows
+    a method, with failures far from the cause (#66.2).  ``surface`` covers
+    everything defined on the class or its bases (methods, properties, class
+    attributes, dunders, including ones added later); ``instance_attrs`` lists
+    the attributes set per instance, which the class does not know about.
+    The class dicts are scanned rather than using hasattr(surface, ...), which
+    would also see metaclass attributes such as ``type.mro`` that instances
+    never resolve, and so reject harmless names like ``mro``.
+    """
+    class_attrs = set().union(*(vars(k) for k in surface.__mro__))
+    for name in names:
+        if name in instance_attrs or name in class_attrs:
+            raise ValueError(
+                f"{owner}.{name}: field name collides with an internal "
+                f"attribute of {surface.__name__}; rename the field"
+            )
+
+
+# Per-instance attributes of TableProxy; everything else it owns is on the
+# class and is caught by check_reserved_names' class-dict scan.
+_PROXY_INSTANCE_ATTRS = frozenset({"_meta", "_alias"})
+
+
 # T parameterises TableProxy by the dataclass it wraps.  This is enough to
 # thread the model type through `cygnet.Table(Account) -> TableProxy[Account]`
 # and `cygnet.get(...) -> Account | None` without affecting runtime behaviour
 # (ColumnProxy attributes are still stamped dynamically; static autocomplete
 # on T.col is a deferred enhancement, gated on a mypy plugin).
 class TableProxy[T]:
-    # Same __new__ / _initialised caching pattern as TableMeta.  The proxy
-    # cache is separate from the meta cache so that their lifetimes are
-    # independent (proxy → meta is a strong reference, but not vice versa).
+    # Same build-in-__new__ / _ready publication pattern as TableMeta (see
+    # meta.py), under the same _BUILD_LOCK.  The proxy cache is separate from
+    # the meta cache so that their lifetimes are independent (proxy → meta is
+    # a strong reference, but not vice versa).
+    _ready: bool = False
+
     def __new__(cls, target_cls: type[T]) -> TableProxy[T]:
-        if (cached := _proxy_cache.get(target_cls)) is not None:
+        cached = _proxy_cache.get(target_cls)
+        # Fast path: reused on every create/save (TableProxy(type(obj))), so
+        # a finished proxy is returned without taking the lock.
+        if cached is not None and cached._ready:
             return cached
-        instance = super().__new__(cls)
-        _proxy_cache[target_cls] = instance
-        return instance
+        with _BUILD_LOCK:
+            cached = _proxy_cache.get(target_cls)
+            if cached is not None:
+                # Another thread finished it while we waited.  (Nothing
+                # re-enters TableProxy mid-build — meta.py never calls it — so
+                # an in-progress entry is never seen here.)
+                return cached
+            instance = super().__new__(cls)
+            _proxy_cache[target_cls] = instance
+            try:
+                instance._build(target_cls)
+            except BaseException:
+                # #33, mirroring TableMeta's S26 guard.  The WeakValueDictionary
+                # alone does not evict a failed build — the failing frame
+                # (reachable from a held traceback) keeps it alive — so the
+                # next Table(cls) would get a proxy with no _meta.  Under the
+                # lock nobody else can have installed an entry since we did,
+                # but evict only our own entry anyway: it costs nothing.
+                if _proxy_cache.get(target_cls) is instance:
+                    del _proxy_cache[target_cls]
+                raise
+            # Set last: the fast path above must never return a proxy whose
+            # _meta or columns are still being stamped (#67).
+            instance._ready = True
+            return instance
 
     def __init__(self, target_cls: type[T]) -> None:
-        # __new__ can return a cached instance, but Python still calls
-        # __init__ on it.  The _initialised flag short-circuits re-running
-        # the expensive introspection + column-proxy stamping on every
-        # cygnet.Table(Cls) call.  Without this guard, the ColumnProxy
-        # attributes would be rebuilt (and replaced) on each call, breaking
-        # identity comparisons elsewhere in the codebase.
-        if hasattr(self, "_initialised"):
-            return
-        # Set the flag BEFORE building the proxy state.  The ordering is
-        # defensive: no known caller re-enters TableProxy during TableMeta()
-        # (meta.py never imports or calls TableProxy), but if one did, the guard
-        # would short-circuit it rather than let it half-initialise twice.
-        # A failed build is evicted from _proxy_cache below (#33), so the
-        # flag cannot leave a stale proxy behind.
-        self._initialised = True
-        try:
-            self._meta = TableMeta(target_cls)
-            # Aliased proxies (.AS("name")) carry _alias; the cached "main"
-            # proxy returned by Table(cls) does not.  None is the unaliased
-            # default — _sql_name resolves it to the meta's table name.
-            self._alias: str | None = None
-            # Stamp a ColumnProxy onto the proxy for every field in the model.
-            # This is what makes T.name, T.email, etc. resolve to proxies.
-            # After this loop, attribute access is plain Python — no
-            # __getattr__ magic — which keeps IDE autocompletion and
-            # type-checking simple.
-            for f in self._meta.fields:
-                setattr(self, f.attr_name, ColumnProxy(self, f))
-        except Exception:
-            # #33, mirroring TableMeta's S26 guard: __new__ cached this
-            # instance before the build ran, and the flag above is already
-            # set.  The WeakValueDictionary alone does not evict it — the
-            # failing frame (reachable from a held traceback) keeps self
-            # alive — so the next Table(cls) would get the cache hit, take
-            # the early return, and receive a proxy with no _meta.  Evict
-            # only our own entry, so a failure never discards a proxy some
-            # other call installed.
-            if _proxy_cache.get(target_cls) is self:
-                del _proxy_cache[target_cls]
-            raise
+        # Intentionally empty: Python calls __init__ on every TableProxy(cls),
+        # cache hits included, and the build already ran in __new__.
+        pass
+
+    def _build(self, target_cls: type[T]) -> None:
+        self._meta = TableMeta(target_cls)
+        check_reserved_names(
+            target_cls.__name__,
+            (f.attr_name for f in self._meta.fields),
+            TableProxy,
+            _PROXY_INSTANCE_ATTRS,
+        )
+        # Aliased proxies (.AS("name")) carry _alias; the cached "main"
+        # proxy returned by Table(cls) does not.  None is the unaliased
+        # default — _sql_name resolves it to the meta's table name.
+        self._alias: str | None = None
+        # Stamp a ColumnProxy onto the proxy for every field in the model.
+        # This is what makes T.name, T.email, etc. resolve to proxies.
+        # After this loop, attribute access is plain Python — no
+        # __getattr__ magic — which keeps IDE autocompletion and
+        # type-checking simple.
+        for f in self._meta.fields:
+            setattr(self, f.attr_name, ColumnProxy(self, f))
 
     @property
     def _sql_name(self) -> str:
@@ -176,9 +218,11 @@ class TableProxy[T]:
         # canonical proxy), which is what makes their render_sql emit the
         # alias instead of the table name.
         new = object.__new__(type(self))
-        new._initialised = True
         new._meta = self._meta
         new._alias = alias
         for f in new._meta.fields:
             setattr(new, f.attr_name, ColumnProxy(new, f))
+        # Never cached, so the flag is not load-bearing; set so every finished
+        # proxy reads the same way.
+        new._ready = True
         return new

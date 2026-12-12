@@ -6,11 +6,17 @@
 # reference to the TableMeta survives, the entry is reclaimed — but in
 # practice, TableProxy (proxy.py) holds a strong reference for the lifetime
 # of the proxy, so the cache entry lives as long as the proxy does.
+#
+# Thread safety (#67): first use of a model may happen on several threads at
+# once (thread pools, free-threaded builds).  Both this cache and proxy.py's
+# are populated under one module-level RLock, _BUILD_LOCK; see TableMeta.__new__.
 
 from __future__ import annotations
 
 import dataclasses
 import inspect
+import os
+import threading
 import types
 import typing
 import weakref
@@ -110,6 +116,29 @@ class FieldMeta:
 # is "as long as the user's model class is alive".
 _cache: weakref.WeakValueDictionary[type, TableMeta] = weakref.WeakValueDictionary()
 
+# Guards building and publishing entries in _cache and proxy._proxy_cache (one
+# lock for both, so there is no lock ordering to get wrong).  Reentrant
+# because a build re-enters on the same thread: FK validation calls
+# TableMeta(target) mid-build, and TableProxy's build calls TableMeta.  It is
+# held for the whole build, so an in-progress entry is only ever visible to
+# the thread building it; other threads either block here or skip it on the
+# lock-free fast path because its _ready flag is still False.
+_BUILD_LOCK = threading.RLock()
+
+# Fork safety: a child forked while another thread is mid-build would inherit
+# _BUILD_LOCK held by a thread that does not exist in the child, and hang on
+# its first build of any model.  Holding the lock across fork() (the pattern
+# the stdlib logging module uses for its own lock) means no build is ever in
+# progress at the fork point, so the child also inherits no not-ready cache
+# entries; the forking thread, which survives as the child's only thread,
+# releases it on both sides.
+if hasattr(os, "register_at_fork"):  # absent on Windows, which cannot fork
+    os.register_at_fork(
+        before=_BUILD_LOCK.acquire,
+        after_in_parent=_BUILD_LOCK.release,
+        after_in_child=_BUILD_LOCK.release,
+    )
+
 
 def _make_row_builder(
     cls: type, fields: list[FieldMeta]
@@ -125,6 +154,13 @@ def _make_row_builder(
     fields (absent from the signature), and ``InitVar`` (in the constructor
     signature but filtered out of ``fields`` by _introspect_fields, since it is
     not a column) all break the alignment and route to the kwargs fallback.
+
+    The fallback constructs from the init=True columns only, then assigns the
+    init=False columns with ``object.__setattr__`` (which also works on frozen
+    and slotted classes).  ``__post_init__`` therefore runs first and the
+    stored value then overwrites anything it computed: the row is the truth.
+    An InitVar must have a default, since no column can supply it;
+    _introspect_fields rejects one that doesn't.
 
     Note: for positional-eligible models an arity mismatch raises ``TypeError``
     from ``cls(*row)`` rather than a ``ValueError`` — this only fires on an
@@ -145,36 +181,83 @@ def _make_row_builder(
 
         return _build_positional
 
-    def _build_kwargs(row: Sequence[Any]) -> Any:
-        # strict=True preserves the historical _row_to_obj arity guarantee: a
-        # row/field count mismatch surfaces as ValueError at this seam rather
-        # than silently truncating to the shorter side.
-        return cls(**dict(zip(attr_names, row, strict=True)))
+    # Columns the constructor won't accept (#66.1).  Computed once here so the
+    # common all-init kwargs shape keeps its single-call per-row path.
+    init_names = {f.name for f in dataclasses.fields(cls) if f.init}
+    post_init = [a for a in attr_names if a not in init_names]
+
+    if not post_init:
+
+        def _build_kwargs(row: Sequence[Any]) -> Any:
+            # strict=True preserves the historical _row_to_obj arity guarantee: a
+            # row/field count mismatch surfaces as ValueError at this seam rather
+            # than silently truncating to the shorter side.
+            return cls(**dict(zip(attr_names, row, strict=True)))
+
+    else:
+        # Same name as the plain fallback: callers and tests distinguish only
+        # positional vs kwargs, not how the kwargs path finishes the object.
+        def _build_kwargs(row: Sequence[Any]) -> Any:
+            values = dict(zip(attr_names, row, strict=True))
+            obj = cls(**{k: v for k, v in values.items() if k in init_names})
+            for name in post_init:
+                object.__setattr__(obj, name, values[name])
+            return obj
 
     return _build_kwargs
 
 
 class TableMeta:
-    # __new__ + _initialised guard implements a manual singleton-per-class
-    # pattern.  We can't use __init_subclass__ or a metaclass because
-    # TableMeta isn't subclassed — it's instantiated once per target dataclass.
-    # The _initialised flag prevents __init__ from re-running on cache hits,
-    # since __new__ returns an already-initialised object but Python still
-    # calls __init__ on it.
+    # __new__ implements a manual singleton-per-class pattern.  We can't use
+    # __init_subclass__ or a metaclass because TableMeta isn't subclassed —
+    # it's instantiated once per target dataclass.  The whole build happens in
+    # __new__ (via _build); __init__ is a no-op, because Python calls it on
+    # every TableMeta(cls), cache hits included.
+    #
+    # _ready is the publication flag (#67): False (class default) while an
+    # instance is being built, set True as the build's last step.  The
+    # lock-free fast path only returns ready entries; anything else goes
+    # through _BUILD_LOCK, where a not-ready entry can only be one this thread
+    # is building (FK re-entry) and is returned as-is.
+    _ready: bool = False
+
     def __new__(cls, target_cls: type) -> TableMeta:
-        if (cached := _cache.get(target_cls)) is not None:
+        cached = _cache.get(target_cls)
+        if cached is not None and cached._ready:
             return cached
-        instance = super().__new__(cls)
-        _cache[target_cls] = instance
-        return instance
+        with _BUILD_LOCK:
+            cached = _cache.get(target_cls)
+            if cached is not None:
+                # Ready (another thread finished while we waited), or in
+                # progress on THIS thread: a self- or mutually-referential FK
+                # re-entering from _validate_foreign_keys, which needs the
+                # pass-1-complete instance rather than a recursive build.
+                return cached
+            instance = super().__new__(cls)
+            # Published BEFORE the build so FK re-entry can find it; other
+            # threads cannot see it as ready until _ready is set below.
+            _cache[target_cls] = instance
+            try:
+                instance._build(target_cls)
+            except BaseException:
+                # S26: evict half-built (pass-1 failure: no/duplicate PK,
+                # frozen+DBKey) AND FK-invalid (pass-2 failure: bad
+                # target/type) entries.  BaseException, not Exception: a
+                # not-ready entry left behind (e.g. by KeyboardInterrupt)
+                # would be handed out by the locked path above as if it were
+                # this thread's in-progress build.  Popping by key is safe:
+                # under the lock, no other thread can have installed an entry
+                # for target_cls since we did.
+                _cache.pop(target_cls, None)
+                raise
+            instance._ready = True
+            return instance
 
     def __init__(self, target_cls: type) -> None:
-        # Cache-hit short-circuit: __new__ may have returned an
-        # already-initialised instance; re-running _introspect would
-        # double-populate self.fields and corrupt the cached state.
-        if hasattr(self, "_initialised"):
-            return
+        # Intentionally empty: see __new__.
+        pass
 
+    def _build(self, target_cls: type) -> None:
         self.cls = target_cls
         self.fields: list[FieldMeta] = []
         self.pk: FieldMeta | None = None
@@ -183,44 +266,30 @@ class TableMeta:
         # -1 until a PK is assigned; introspection rejects PK-less models, so a
         # valid (cached) TableMeta always carries a real index here.
         self.pk_idx: int = -1
-        # __new__ inserts the new instance into _cache BEFORE introspection
-        # runs (so a self-referential FK can find it).  Introspection is
-        # two-pass (B9, 2026-06-21): pass 1 (_introspect_fields) builds every
-        # FieldMeta and assigns self.pk without touching FK targets; then we
-        # flip _initialised BEFORE pass 2 (_validate_foreign_keys), so a self-
-        # or mutually-referential FK's TableMeta(target) lookup re-enters
-        # __init__, hits the guard at the top, and returns this now-PK-bearing
-        # instance instead of recursing forever.
-        try:
-            self._introspect_fields()
-            # Default table name: lowercase class name + "s".
-            # @cygnet.table("override") sets __cygnet_table__ to bypass this.
-            # Derived here, behind pass 1's is-a-dataclass guard and inside
-            # the evicting try, because target_cls.__name__ raises
-            # AttributeError for a non-class target (42, int | None) and
-            # would otherwise escape before eviction.  Neither pass reads
-            # table_name; it is set before _initialised so a re-entrant
-            # (self/mutual FK) lookup still sees a complete instance.
-            self.table_name: str = (
-                getattr(target_cls, "__cygnet_table__", None)
-                or target_cls.__name__.lower() + "s"
-            )
-            self._initialised = True
-            self._validate_foreign_keys()
-            # Constructor strategy is decided once here, now that self.fields is
-            # final — reused on every hydrated row.  See _make_row_builder.
-            self.row_builder: Callable[[Sequence[Any]], Any] = _make_row_builder(
-                self.cls, self.fields
-            )
-        except Exception:
-            # S26: evict half-built (pass-1 failure: no/duplicate PK,
-            # frozen+DBKey) AND FK-invalid (pass-2 failure: bad target/type)
-            # entries, so the "every cached entry is fully initialised"
-            # invariant holds for any code that pokes _cache directly.  After
-            # we re-raise, the instance is unreferenced, so a stale
-            # _initialised flag set before a pass-2 failure is moot.
-            _cache.pop(target_cls, None)
-            raise
+        # Introspection is two-pass (B9, 2026-06-21): pass 1
+        # (_introspect_fields) builds every FieldMeta and assigns self.pk
+        # without touching FK targets; pass 2 (_validate_foreign_keys) may
+        # re-enter TableMeta for this same class (self/mutual FK), and __new__
+        # hands back this instance, so everything a re-entrant caller reads
+        # (fields, pk, table_name) is complete before pass 2 starts.
+        self._introspect_fields()
+        # Default table name: lowercase class name + "s".
+        # @cygnet.table("override") sets __cygnet_table__ to bypass this.
+        # Derived here, behind pass 1's is-a-dataclass guard, because
+        # target_cls.__name__ raises AttributeError for a non-class target
+        # (42, int | None).  Read from the class's own __dict__ (#66.3):
+        # getattr would walk the MRO and map an undecorated subclass, usually
+        # with extra columns, onto its parent's table.
+        self.table_name: str = (
+            target_cls.__dict__.get("__cygnet_table__")
+            or target_cls.__name__.lower() + "s"
+        )
+        self._validate_foreign_keys()
+        # Constructor strategy is decided once here, now that self.fields is
+        # final — reused on every hydrated row.  See _make_row_builder.
+        self.row_builder: Callable[[Sequence[Any]], Any] = _make_row_builder(
+            self.cls, self.fields
+        )
 
     def _introspect_fields(self) -> None:
         # Pass 1 (B9): discover fields, column names, and the single PK WITHOUT
@@ -256,7 +325,27 @@ class TableMeta:
         for attr, hint in hints.items():
             if attr not in column_names:
                 # ClassVar / InitVar / KW_ONLY sentinel: surfaced by
-                # get_type_hints but not a real column — skip.
+                # get_type_hints but not a real column — skip.  A required
+                # InitVar is fatal, though (#66.1): hydration constructs the
+                # object from columns, and no column can supply it, so such a
+                # model could be written but never read back.
+                is_initvar = hint is dataclasses.InitVar or isinstance(
+                    hint, dataclasses.InitVar
+                )
+                # Looked up only for InitVars, and with .get: the KW_ONLY
+                # sentinel and annotations inherited from a non-dataclass base
+                # (which get_type_hints also reports) have no entry in
+                # __dataclass_fields__, and the latter are not constructor
+                # parameters either.
+                dc_field = (
+                    self.cls.__dataclass_fields__.get(attr) if is_initvar else None
+                )
+                if dc_field is not None and dc_field.default is dataclasses.MISSING:
+                    raise TypeError(
+                        f"{self.cls.__name__}.{attr}: InitVar without a default "
+                        f"cannot be hydrated — no column supplies it. Give it a "
+                        f"default or make it a regular field"
+                    )
                 continue
             pk_meta: _PrimaryKey | None = None
             fk_meta: _ForeignKey | None = None
@@ -342,12 +431,13 @@ class TableMeta:
             )
 
     def _validate_foreign_keys(self) -> None:
-        # Pass 2 (B9): validate each FK against its target.  Runs AFTER
-        # self._initialised is set, so a self- or mutually-referential target
-        # resolves to an already-built meta (PK present) via the __init__ guard
-        # instead of recursing.  The call-site guard below rejects a target that
-        # is not a dataclass type; introspecting the target then adds the PK
-        # check and the target's own structural checks, raising here if not.
+        # Pass 2 (B9): validate each FK against its target.  A self- or
+        # mutually-referential target resolves, via TableMeta.__new__'s
+        # same-thread re-entry under _BUILD_LOCK, to the in-progress meta (pass
+        # 1 done, PK present) instead of recursing.  The call-site guard below
+        # rejects a target that is not a dataclass type; introspecting the
+        # target then adds the PK check and the target's own structural
+        # checks, raising here if not.
         for fm in self.fields:
             fk_meta = fm.foreign_key
             if fk_meta is None:
