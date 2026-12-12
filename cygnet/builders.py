@@ -37,7 +37,7 @@ from typing import Literal as TypeLiteral
 
 from .cte import CTE, Lateral, RecursiveCTE
 from .executor import Executor
-from .expression import SQLRenderable
+from .expression import SQLRenderable, _require_renderable
 from .predicate import Literal, Predicate, _All
 from .proxy import ColumnProxy, TableProxy
 
@@ -358,6 +358,10 @@ class SelectBuilder(_Builder):
         return self
 
     def ORDER_BY(self, *columns: SQLRenderable, DESC: bool = False) -> SelectBuilder:  # noqa: N803
+        # Checked here rather than at render time so the error names the
+        # call that caused it (#70.4); a bound $N would sort by a constant.
+        for c in columns:
+            _require_renderable(c, "ORDER_BY")
         direction = "DESC" if DESC else "ASC"
         # extend (not append) so ORDER_BY(T.a, T.b) adds two entries.
         self._order.extend((c, direction) for c in columns)
@@ -373,6 +377,9 @@ class SelectBuilder(_Builder):
                 "GROUP_BY requires explicit column selection — "
                 "use SELECT(db, col1, col2, ...) rather than SELECT(db)"
             )
+        # A bound $N would group by a constant (#70.4).
+        for c in columns:
+            _require_renderable(c, "GROUP_BY")
         self._group.extend(columns)
         return self
 

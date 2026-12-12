@@ -206,19 +206,27 @@ class DBAdapter(Protocol):
     ) -> tuple[Any, ...] | None: ...
 
 
-@dataclass(frozen=True)
-class PrefixOp:
+@dataclass(frozen=True, eq=False)
+class PrefixOp(_InfixOps):
     """Prefix operator: renders as 'OP (expr)', e.g., NOT (accounts.active = $1).
 
     The operand is wrapped in parens to avoid precedence surprises — this
     means NOT x = 1 renders as NOT (x = $1), not NOT x = $1.
+
+    eq=False + _InfixOps (#70.3, ADR 0009): ``~p == False`` builds SQL
+    instead of a dataclass field comparison, and the node is unhashable.
     """
+
+    # A parent operator parenthesises this node (see predicate.py header).
+    _sql_compound = True
 
     op: str
     operand: Any
 
     def render_sql(self, params: list[Any]) -> str:
-        return f"{self.op} ({self.operand.render_sql(params)})"
+        # _render_operand rather than operand.render_sql: a plain value
+        # (op("NOT", True)) binds as $N instead of failing (#70.4).
+        return f"{self.op} ({Predicate._render_operand(self.operand, params)})"
 
     # __and__ / __or__ let PrefixOp participate in compound expressions:
     # cygnet.op("NOT", T.active == True) & (T.name == "x")
@@ -237,19 +245,28 @@ class PrefixOp:
         return PrefixOp(op="NOT", operand=self)
 
 
-@dataclass(frozen=True)
-class SuffixOp:
+@dataclass(frozen=True, eq=False)
+class SuffixOp(_InfixOps):
     """Suffix operator: renders as 'expr OP', e.g., accounts.email IS NULL.
 
-    Unlike PrefixOp, no parens are added — suffix SQL operators (IS NULL,
-    IS NOT NULL) bind tightly enough that parens would be unusual.
+    Unlike PrefixOp, an atomic operand (column, function call, $N) is left
+    bare; a compound operand is parenthesised, because IS NULL / IS TRUE
+    bind tighter than comparison and logical operators:
+    ``is_null(T.a == 1)`` must render ``(t.a = $1) IS NULL``, not
+    ``t.a = ($1 IS NULL)`` (#55).
+
+    eq=False + _InfixOps (#70.3, ADR 0009): ``is_null(x) == False`` builds
+    SQL instead of a dataclass field comparison, and the node is unhashable.
     """
+
+    # A parent operator parenthesises this node (see predicate.py header).
+    _sql_compound = True
 
     operand: Any
     op: str
 
     def render_sql(self, params: list[Any]) -> str:
-        return f"{self.operand.render_sql(params)} {self.op}"
+        return f"{Predicate._render_child(self.operand, params)} {self.op}"
 
     def __and__(self, other: Any) -> Predicate:
         return Predicate(self, "AND", other)
@@ -833,8 +850,8 @@ def in_(left: Any, values: Any) -> Predicate:
     return Predicate(left, "IN", RowValue(items=tuple(elements)))
 
 
-@dataclass(frozen=True)
-class _Exists:
+@dataclass(frozen=True, eq=False)
+class _Exists(_InfixOps):
     """`EXISTS (subquery)` / `NOT EXISTS (subquery)` predicate.
 
     Distinct from PrefixOp because PrefixOp wraps its operand in parens
@@ -848,7 +865,14 @@ class _Exists:
     do, so EXISTS can compose freely with column predicates::
 
         .WHERE(cygnet.exists(inner) & (T.active == True))
+
+    eq=False + _InfixOps (#70.3, ADR 0009): ``exists(q) == False`` builds
+    SQL, and the node is unhashable like every other expression node.
     """
+
+    # A parent operator parenthesises this node: NOT EXISTS binds looser
+    # than comparison operators (see predicate.py header).
+    _sql_compound = True
 
     op: str  # "EXISTS" or "NOT EXISTS"
     subquery: Any  # SelectBuilder, but typed Any to avoid an import cycle.
@@ -922,6 +946,19 @@ def not_exists(subquery: Any) -> _Exists:
     return _Exists(op="NOT EXISTS", subquery=subquery)
 
 
+def _require_renderable(value: Any, position: str) -> None:
+    """Reject a plain Python value in an ordering / grouping / partition
+    position (#70.4).  These positions cannot take a bound parameter the way
+    operands do: PostgreSQL reads `ORDER BY $1` as a constant sort key, not
+    as a column ordinal, so the query would run and silently ignore it."""
+    if not hasattr(value, "render_sql"):
+        raise TypeError(
+            f"{position} expects SQL expressions (columns, function calls, "
+            f"cygnet.lit(...)), got {type(value).__name__} {value!r}; for a "
+            f"column ordinal write cygnet.lit('1')"
+        )
+
+
 @dataclass(frozen=True, eq=False)
 class FunctionCall(_InfixOps):
     """A SQL function call: `NAME(arg1, arg2, ...)`.
@@ -992,19 +1029,29 @@ class FunctionCall(_InfixOps):
         ORDER BY, and (rarely) WHERE, the same way an ordinary
         FunctionCall does.
         """
+        # Plain values are rejected here, not bound: `PARTITION BY $1` /
+        # `ORDER BY $1` partition or sort by a constant, never by ordinal,
+        # so binding would be silently wrong (#70.4).
+        # Materialise first: partition_by may be a one-shot iterable, and the
+        # check below must not consume what WindowSpec is built from.
+        partition_by = tuple(partition_by)
+        for entry in partition_by:
+            _require_renderable(entry, "OVER(partition_by=...)")
         # Normalise order_by entries to (renderable, direction) tuples.
         # A bare ColumnProxy / FunctionCall / Literal entry implies ASC.
         normalised_order: list[tuple[Any, str]] = []
         for entry in order_by:
             if isinstance(entry, tuple):
                 col, direction = entry
+                _require_renderable(col, "OVER(order_by=...)")
                 normalised_order.append((col, direction))
             else:
+                _require_renderable(entry, "OVER(order_by=...)")
                 normalised_order.append((entry, "ASC"))
         return WindowExpression(
             function=self,
             spec=WindowSpec(
-                partition_by=tuple(partition_by),
+                partition_by=partition_by,
                 order_by=tuple(normalised_order),
                 frame=frame,
             ),

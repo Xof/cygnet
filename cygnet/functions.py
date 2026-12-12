@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from .expression import FunctionCall, fn
@@ -63,7 +64,42 @@ nullif = fn("nullif")
 
 # Time / now
 now = fn("now")
-current_timestamp = fn("current_timestamp")
+
+
+@dataclass(frozen=True, eq=False)
+class _SQLValueFunction(FunctionCall):
+    # current_timestamp is an SQL value keyword, not a function: PostgreSQL
+    # accepts it bare or with an integer-literal precision, and rejects
+    # `current_timestamp()` (#70.2).  Subclassing FunctionCall keeps the
+    # comparison / arithmetic / OVER surface of the fn() it replaced.
+    def render_sql(self, params: list[Any]) -> str:
+        if not self.args:
+            return self.name
+        # Inlined, not bound: the grammar needs an integer constant here, and
+        # current_timestamp() validated it as a non-negative int.
+        return f"{self.name}({self.args[0]})"
+
+
+def current_timestamp(precision: int | None = None) -> FunctionCall:
+    """`current_timestamp` / `current_timestamp(precision)`.
+
+    Renders the bare SQL keyword (start of the current transaction, like
+    `now()`, which is the function-call spelling of the same value).
+    `precision` (fractional-second digits) is inlined as an integer literal.
+    """
+    if precision is None:
+        return _SQLValueFunction(name="current_timestamp", args=())
+    if not isinstance(precision, int) or isinstance(precision, bool):
+        raise TypeError(
+            f"current_timestamp() precision must be an int, "
+            f"got {type(precision).__name__}"
+        )
+    if precision < 0:
+        raise ValueError(
+            f"current_timestamp() precision must be non-negative, got {precision}"
+        )
+    return _SQLValueFunction(name="current_timestamp", args=(precision,))
+
 
 # Array / aggregation
 array_agg = fn("array_agg")

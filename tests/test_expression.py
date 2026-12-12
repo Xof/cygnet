@@ -193,3 +193,135 @@ class TestIsNullIsNotNull:
         sql = expr.render_sql(params)
         assert sql == "accounts.email IS NOT NULL"
         assert params == []
+
+
+class TestOperatorNodeEquality:
+    """#70.3: PrefixOp, SuffixOp and _Exists follow ADR 0009 like the other
+    expression nodes — `==` builds SQL, and the nodes are unhashable."""
+
+    def _exists(self) -> Any:
+        from tests.conftest import FakeDB
+
+        return cygnet.exists(cygnet.SELECT(FakeDB(), cygnet.lit("1")).FROM(LogTable))
+
+    def test_suffix_eq_builds_predicate(self):
+        result = cygnet.is_null(AccountTable.id) == cygnet.is_null(AccountTable.name)
+        from cygnet.predicate import Predicate
+
+        assert isinstance(result, Predicate)
+
+    def test_nodes_are_unhashable(self):
+        for node in (
+            cygnet.is_null(AccountTable.id),
+            ~(AccountTable.id == 1),
+            self._exists(),
+        ):
+            with pytest.raises(TypeError, match="unhashable"):
+                hash(node)
+
+    def test_suffix_compared_to_false_renders(self):
+        params: list = []
+        sql = (cygnet.is_null(AccountTable.email) == False).render_sql(params)  # noqa: E712
+        assert sql == "(accounts.email IS NULL) = $1"
+        assert params == [False]
+
+    def test_prefix_compared_to_false_renders(self):
+        params: list = []
+        sql = ((~(AccountTable.id == 1)) == False).render_sql(params)  # noqa: E712
+        assert sql == "(NOT (accounts.id = $1)) = $2"
+
+    def test_exists_compared_to_false_renders(self):
+        params: list = []
+        sql = (self._exists() == False).render_sql(params)  # noqa: E712
+        assert sql == "(EXISTS (SELECT 1 FROM log_entries)) = $1"
+
+    def test_suffix_ordering_comparison_renders(self):
+        params: list = []
+        sql = (cygnet.is_null(AccountTable.id) < 1).render_sql(params)
+        assert sql == "(accounts.id IS NULL) < $1"
+
+    async def test_where_suffix_eq_false(self):
+        from tests.conftest import FakeDB
+
+        db = FakeDB(rows=[])
+        await (
+            cygnet.SELECT(db)
+            .FROM(AccountTable)
+            .WHERE(cygnet.is_null(AccountTable.email) == False)  # noqa: E712
+        )
+        assert "WHERE ((accounts.email IS NULL) = $1)" in db.last_sql
+
+
+class TestPlainValueOperands:
+    """#70.4: plain Python values in boolean positions bind as $N; in
+    ordering / grouping / partition positions they are rejected, because a
+    bound constant there would sort or group by nothing."""
+
+    def test_and_with_plain_value_binds(self):
+        params: list = []
+        sql = ((AccountTable.id == 1) & True).render_sql(params)
+        assert sql == "(accounts.id = $1) AND ($2)"
+        assert params == [1, True]
+
+    def test_or_with_plain_value_binds(self):
+        params: list = []
+        sql = ((AccountTable.id == 1) | False).render_sql(params)
+        assert sql == "(accounts.id = $1) OR ($2)"
+        assert params == [1, False]
+
+    def test_prefix_with_plain_value_binds(self):
+        params: list = []
+        sql = cygnet.op("NOT", True).render_sql(params)
+        assert sql == "NOT ($1)"
+        assert params == [True]
+
+    def test_suffix_with_plain_value_binds(self):
+        params: list = []
+        assert cygnet.ops(1, "IS NULL").render_sql(params) == "$1 IS NULL"
+        assert params == [1]
+
+    def test_over_partition_by_plain_value_raises(self):
+        with pytest.raises(TypeError, match="partition_by"):
+            cygnet.fn("row_number")().OVER(partition_by=[1])
+
+    def test_over_order_by_plain_value_raises(self):
+        with pytest.raises(TypeError, match="order_by"):
+            cygnet.fn("row_number")().OVER(order_by=[1])
+
+    def test_over_order_by_tuple_plain_value_raises(self):
+        with pytest.raises(TypeError, match="order_by"):
+            cygnet.fn("row_number")().OVER(order_by=[("name", "DESC")])
+
+    def test_over_partition_by_one_shot_iterable_is_kept(self):
+        # The validation pass must not consume a generator before the
+        # WindowSpec is built from it.
+        params: list = []
+        sql = (
+            cygnet.fn("row_number")()
+            .OVER(partition_by=(c for c in [AccountTable.id]))
+            .render_sql(params)
+        )
+        assert sql == "row_number() OVER (PARTITION BY accounts.id)"
+
+    def test_over_with_renderables_still_works(self):
+        params: list = []
+        sql = (
+            cygnet.fn("row_number")()
+            .OVER(partition_by=[cygnet.lit("1")], order_by=[(AccountTable.id, "DESC")])
+            .render_sql(params)
+        )
+        assert sql == "row_number() OVER (PARTITION BY 1 ORDER BY accounts.id DESC)"
+
+    def test_order_by_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="ORDER_BY"):
+            cygnet.SELECT(FakeDB()).FROM(AccountTable).ORDER_BY(1)
+
+    def test_group_by_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="GROUP_BY"):
+            cygnet.SELECT(FakeDB(), AccountTable.name).FROM(AccountTable).GROUP_BY(
+                "name"
+            )

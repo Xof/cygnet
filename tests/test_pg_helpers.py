@@ -70,7 +70,7 @@ class TestJsonb:
         # (data ->> 'name') = 'Fred'  (PG: ->> binds tighter than =)
         pred = jb.get_text(DocumentTable.payload, "name") == "Fred"
         sql = pred.render_sql(params)
-        assert sql == "documents.payload ->> $1 = $2"
+        assert sql == "(documents.payload ->> $1) = $2"
         assert params == ["name", "Fred"]
 
     def test_path_match_at(self):
@@ -214,13 +214,14 @@ class TestFts:
     def test_to_tsvector_default_config(self):
         params: list = []
         sql = fts.to_tsvector(DocumentTable.body).render_sql(params)
-        assert sql == "to_tsvector($1, documents.body)"
-        assert params == ["english"]
+        assert sql == "to_tsvector('english'::regconfig, documents.body)"
+        assert params == []
 
     def test_to_tsvector_custom_config(self):
         params: list = []
-        fts.to_tsvector(DocumentTable.body, config="spanish").render_sql(params)
-        assert params == ["spanish"]
+        sql = fts.to_tsvector(DocumentTable.body, config="spanish").render_sql(params)
+        assert sql == "to_tsvector('spanish'::regconfig, documents.body)"
+        assert params == []
 
     def test_matches_renders_at_at(self):
         params: list = []
@@ -229,9 +230,10 @@ class TestFts:
             fts.web_query("fierce ORM"),
         ).render_sql(params)
         assert sql == (
-            "to_tsvector($1, documents.body) @@ websearch_to_tsquery($2, $3)"
+            "to_tsvector('english'::regconfig, documents.body)"
+            " @@ websearch_to_tsquery('english'::regconfig, $1)"
         )
-        assert params == ["english", "english", "fierce ORM"]
+        assert params == ["fierce ORM"]
 
     def test_rank_in_order_by(self):
         params: list = []
@@ -247,20 +249,20 @@ class TestFts:
     def test_to_tsquery_config_first(self):
         params: list = []
         sql = fts.to_tsquery("a & b").render_sql(params)
-        assert sql == "to_tsquery($1, $2)"
-        assert params == ["english", "a & b"]
+        assert sql == "to_tsquery('english'::regconfig, $1)"
+        assert params == ["a & b"]
 
     def test_plain_query_renders_plainto(self):
         params: list = []
         sql = fts.plain_query("fierce orm").render_sql(params)
-        assert sql == "plainto_tsquery($1, $2)"
-        assert params == ["english", "fierce orm"]
+        assert sql == "plainto_tsquery('english'::regconfig, $1)"
+        assert params == ["fierce orm"]
 
     def test_phrase_query_renders_phraseto(self):
         params: list = []
         sql = fts.phrase_query("fierce small orm").render_sql(params)
-        assert sql == "phraseto_tsquery($1, $2)"
-        assert params == ["english", "fierce small orm"]
+        assert sql == "phraseto_tsquery('english'::regconfig, $1)"
+        assert params == ["fierce small orm"]
 
     def test_rank_cd_renders_cover_density(self):
         params: list = []
@@ -278,8 +280,11 @@ class TestFts:
             fts.web_query("fierce"),
         ).render_sql(params)
         # config is the first arg, document second, query third.
-        assert sql == "ts_headline($1, documents.body, websearch_to_tsquery($2, $3))"
-        assert params == ["english", "english", "fierce"]
+        assert sql == (
+            "ts_headline('english'::regconfig, documents.body,"
+            " websearch_to_tsquery('english'::regconfig, $1))"
+        )
+        assert params == ["fierce"]
 
     async def test_fts_in_full_query(self):
         db = FakeDB(rows=[])
@@ -306,3 +311,65 @@ class TestFts:
         # ORDER BY should append DESC because ts_rank's FunctionCall doesn't
         # opt out of direction suffixing.
         assert sql.rstrip().endswith("DESC")
+
+
+class TestFtsConfigValidation:
+    """#70.6: the config is inlined as a regconfig literal so the WHERE
+    expression matches a functional index under generic (prepared) plans;
+    since the text is inlined, it is validated first."""
+
+    def test_schema_qualified_config(self):
+        params: list = []
+        sql = fts.web_query("x", config="pg_catalog.simple").render_sql(params)
+        assert sql == "websearch_to_tsquery('pg_catalog.simple'::regconfig, $1)"
+        assert params == ["x"]
+
+    def test_renderable_config_passes_through(self):
+        params: list = []
+        sql = fts.to_tsvector(
+            DocumentTable.body, config=DocumentTable.title
+        ).render_sql(params)
+        assert sql == "to_tsvector(documents.title, documents.body)"
+
+    def test_invalid_config_text_raises(self):
+        import pytest
+
+        for bad in ("english'; DROP TABLE x; --", "", "a.b.c", "1english", "en glish"):
+            with pytest.raises(ValueError, match="config"):
+                fts.to_tsvector(DocumentTable.body, config=bad)
+
+    def test_non_string_config_raises(self):
+        import pytest
+
+        with pytest.raises(TypeError, match="config"):
+            fts.plain_query("x", config=None)  # type: ignore[arg-type]
+
+    def test_every_config_helper_validates(self):
+        import pytest
+
+        for helper in (
+            fts.to_tsquery,
+            fts.plain_query,
+            fts.phrase_query,
+            fts.web_query,
+        ):
+            with pytest.raises(ValueError):
+                helper("x", config="bad config")
+        with pytest.raises(ValueError):
+            fts.headline(DocumentTable.body, "q", config="bad config")
+
+
+class TestArraysAnyDocs:
+    """#70.5: `x != ANY(arr)` is true whenever arr holds any other value, so
+    the docs must steer NOT-IN users to `!= all()`, not `!= any()`."""
+
+    def test_any_docstring_points_not_in_at_all(self):
+        doc = arr.any.__doc__ or ""
+        assert "!=" not in doc.split("NOT IN")[0]
+        assert "arr.all" in doc
+
+    def test_module_header_does_not_pair_any_with_not_equal(self):
+        import inspect
+
+        source = inspect.getsource(arr)
+        assert "pair them with `==` / `!=`" not in source
