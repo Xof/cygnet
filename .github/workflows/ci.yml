@@ -27,11 +27,20 @@ on:
 
 # Opt every JS-based action into Node 24 ahead of the September 2026
 # Node 20 removal.  GitHub honours this env var on the runner and
-# applies it to actions/checkout, actions/setup-python, codecov, etc.
+# applies it to actions/checkout, actions/upload-artifact, etc.
 # without us needing to bump each action's major version individually.
 # Once the actions ship Node-24-native versions, this can come out.
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+# Coverage is combined in-repo, not uploaded to a hosted service.  Every
+# unit and integration leg writes its own named coverage data file and
+# uploads it as an artifact; the `coverage` job merges them into one
+# report in its job summary.  One report is the point: the psycopg adapter
+# (cygnet/psycopg_db.py) is exercised only by the integration legs, so any
+# single leg understates the real figure.  (Codecov was used
+# before this, but tokenless uploads were rejected on every run and
+# fail_ci_if_error: false hid it.)
 
 jobs:
 
@@ -47,7 +56,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # Every released version from the requires-python floor up.  3.14
+        # differs in ways that reach this library (annotations are evaluated
+        # lazily, PEP 649), so passing on one says little about the other.
+        python-version: ["3.12", "3.13", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -78,30 +90,47 @@ jobs:
         run: uv run mypy cygnet
 
       - name: Unit tests
+        env:
+          # A per-leg name so the coverage job can combine all legs without
+          # one artifact's file overwriting another's.
+          COVERAGE_FILE: .coverage.unit-py${{ matrix.python-version }}
         run: |
           uv run pytest tests/ --ignore=tests/integration \
             -v \
             --cov=cygnet \
-            --cov-report=xml \
             --cov-report=term-missing
 
-      - name: Upload coverage
-        uses: codecov/codecov-action@v4
-        if: matrix.python-version == '3.12'
+      # always(): a failing test still leaves a coverage file worth merging.
+      # include-hidden-files: upload-artifact@v4 silently skips dotfiles
+      # without it, and every coverage data file is a dotfile.
+      - name: Upload coverage data
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          files: coverage.xml
-          fail_ci_if_error: false
+          name: coverage-unit-py${{ matrix.python-version }}
+          path: .coverage.unit-py${{ matrix.python-version }}
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
 
   # ── Integration tests (live PostgreSQL via Docker service) ────────────────
 
   integration:
-    name: Integration tests — PG ${{ matrix.pg-version }}
+    name: Integration tests — PG ${{ matrix.pg-version }} / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
         pg-version: ["14", "15", "16", "17", "18"]
+        python-version: ["3.12"]
+        # One extra leg, newest Python against newest PG, rather than a full
+        # cross product: the driver/adapter paths are what differ by Python
+        # version, and one leg exercises them.  (The include adds a new
+        # combination because it changes python-version on the PG 18 row.)
+        include:
+          - pg-version: "18"
+            python-version: "3.14"
 
     services:
       postgres:
@@ -123,7 +152,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           enable-cache: true
 
       - name: Install dependencies
@@ -132,19 +161,72 @@ jobs:
       - name: Integration tests
         env:
           CYGNET_TEST_DSN: postgresql://cygnet:cygnet@localhost:5432/cygnet_test
+          COVERAGE_FILE: .coverage.integration-pg${{ matrix.pg-version }}-py${{ matrix.python-version }}
         run: |
           uv run pytest tests/integration \
             -v \
             -m integration \
-            --cov=cygnet \
-            --cov-report=xml
+            --cov=cygnet
 
-      - name: Upload coverage
-        uses: codecov/codecov-action@v4
-        if: matrix.pg-version == '16'
+      - name: Upload coverage data
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          files: coverage.xml
-          fail_ci_if_error: false
+          name: coverage-integration-pg${{ matrix.pg-version }}-py${{ matrix.python-version }}
+          path: .coverage.integration-pg${{ matrix.pg-version }}-py${{ matrix.python-version }}
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ── Combined coverage (report-only) ───────────────────────────────────────
+  # Merges every unit and integration leg's data file into one report in the
+  # job summary.  Report-only: no fail_under, and continue-on-error so a
+  # failed combine (e.g. no leg reached pytest) cannot turn the run red — a
+  # red run on main would also stop bench using it as a baseline.  !cancelled() rather than success(): a failing test leg
+  # still produced coverage data, and the report is most useful exactly then.
+  # Combining works because every job checks out to the same workspace path
+  # and [tool.coverage.run] relative_files stores paths relative to it.
+
+  coverage:
+    name: Coverage (combined)
+    runs-on: ubuntu-latest
+    needs: [unit, integration]
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev
+
+      - name: Download coverage data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+          path: coverage-data
+
+      - name: Combine and report
+        # The leg list is printed because a leg that failed before pytest
+        # (format, lint, mypy) uploads nothing, and the figure would otherwise
+        # look complete while missing it.
+        run: |
+          {
+            echo "## Combined coverage (unit + integration)"
+            echo ""
+            echo "Legs included:"
+            for f in coverage-data/.coverage.*; do echo "- \`${f#coverage-data/.coverage.}\`"; done
+            echo ""
+          } >> $GITHUB_STEP_SUMMARY
+          uv run coverage combine coverage-data
+          uv run coverage report --format=markdown --show-missing >> $GITHUB_STEP_SUMMARY
+          uv run coverage report --show-missing
 
   # ── Build check ───────────────────────────────────────────────────────────
 

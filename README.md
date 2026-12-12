@@ -1142,10 +1142,19 @@ just test-all        # full suite including integration (requires Docker)
 just pg-psql         # open psql against the test container
 ```
 
+The checked-in `.python-version` pins local runs to Python 3.12, the
+`requires-python` floor, so `uv run` matches a CI interpreter even when a
+newer Python is installed. This matters most against 3.14, whose lazy
+annotations (PEP 649) let a forward reference pass that fails on 3.12.
+
 CI does not run on push or pull request. Run `just check` before pushing;
-the full pipeline (unit tests, integration tests on PostgreSQL 14–18, build,
-audit, benchmarks) is dispatched by hand — `gh workflow run ci.yml --ref main`
+the full pipeline (unit tests on Python 3.12–3.14, integration tests on
+PostgreSQL 14–18 plus a Python 3.14 / PostgreSQL 18 leg, build, audit,
+benchmarks) is dispatched by hand — `gh workflow run ci.yml --ref main`
 after a block of work lands, or `--ref <branch>` to check a branch first.
+Coverage from every unit and integration leg is combined into a single
+report in the `coverage` job's summary; a local `just check` covers the
+unit suite only, so it shows the psycopg adapter (`psycopg_db.py`) at 0%.
 
 ## Benchmarks
 
