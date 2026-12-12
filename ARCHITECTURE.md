@@ -42,6 +42,16 @@ Tests: `tests/` unit suite against `tests/conftest.py:FakeDB` (no DB);
 `tests/integration/` real-PG round-trips (CI matrix PG 14–18); `bench/` advisory
 pytest-benchmark + cross-ORM comparison.
 
+**CI is dispatch-only.** `.github/workflows/ci.yml` has no `push`/`pull_request`
+trigger — only `workflow_dispatch` plus a weekly cron that runs just the dependency
+audit. Run the full pipeline by hand after a block of work lands
+(`gh workflow run ci.yml --ref main`) or on a branch before merging
+(`--ref my-branch`; non-`main` refs also get a bench diff against main's last
+artifact). PRs therefore carry **no status checks** and nothing gates a merge
+automatically: `just check` (fmt-check + lint + typecheck + unit tests) is the
+pre-push gate, and integration tests (need PostgreSQL) run only on dispatch or via
+`just test-all`.
+
 ## Invariants
 
 Load-bearing rules. THEORY.md §"Invariants, and why they hold" supplies the *why*;
@@ -52,6 +62,7 @@ this is the enumeration.
 - **One shared `params: list` threads through the whole render, numbered monotonically in document order (`$N = len(params)` after append).** Breaks: every renderable must append in left-to-right textual order; any out-of-order or two-pass rendering corrupts `$N` numbering and the adapter's `$N`→`%s` translation.
 - **Anything in a WHERE/SELECT-list/ORDER BY/HAVING/SET-RHS position must implement `render_sql(self, params) -> str`.** Breaks: non-renderables don't compose; this protocol is the only contract the executor relies on.
 - **`TableProxy`/`TableMeta` are per-class singletons (WeakValueDictionary); code compares them by identity (`b._table is X`).** Breaks: a non-singleton proxy fails identity checks in the executor. `.AS(alias)` deliberately returns a *fresh* proxy (self-joins need two); the canonical `Table(cls)` stays singleton.
+- **A `ForeignKey` target must be a dataclass class, checked in `TableMeta._validate_foreign_keys` *before* `TableMeta(target)` is called.** Breaks: `TableMeta.__new__` caches the instance before `__init__` runs, and `__init__` reads `target_cls.__name__` ahead of its evicting `try/except`; a non-class target (`int | None`, `42`) would raise a bare `AttributeError` and leave a half-built entry in `_cache`. The call-site check raises a `TypeError` naming the model and field, and the failing model is evicted by its own `try/except`.
 - **Exactly one `DBKey` or `AppKey` field per model.** Breaks: `meta._introspect` raises; composite PKs are unsupported by design.
 - **`DBKey` + `frozen=True` is rejected at introspection time.** Breaks: post-INSERT the executor `setattr`s the generated PK; a frozen instance would raise `FrozenInstanceError` deep in insert — caught early so the error names the model.
 - **`AppKey` + `None` at INSERT raises; empty `UPDATE … SET` raises; unknown `SET`/INSERT/`DO UPDATE` kwargs raise.** Breaks: these are anti-silent-no-op rails — a typo'd field name must fail loudly, not emit a no-op.
@@ -95,6 +106,7 @@ wrapper.
 - **Change row→object hydration** → construction strategy in `meta.py` (`_make_row_builder`); per-query mapping in `executor.py`.
 - **Add a new expression node** → implement `render_sql(self, params)`; it composes everywhere automatically (the operator-overload menu is the `_InfixOps` mixin in `predicate.py`).
 - **Add PK/FK/column semantics** → marker in `annotations.py` + introspection in `meta.py`.
+- **Change how column types render in generated stubs** → `stubs._format_type` (classes by `__qualname__`, via `isinstance(t, type)`; unions/generics via `str()`). `meta._type_name` is a deliberate duplicate for error messages and uses `__name__`; keep the discriminators in step.
 - **Add a `db` adapter** → satisfy the `DBAdapter` Protocol (`expression.py`); `psycopg_db.py` / `asyncpg_db.py` are the two references (`isinstance(adapter, DBAdapter)` checks shape).
 
 ---
