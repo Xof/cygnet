@@ -511,9 +511,9 @@ class Executor:
         represents an outer-join miss.
 
         ``can_miss`` is the caller's decision about whether the chunk can
-        legitimately be all-NULL: True for LEFT JOIN right-side, RIGHT
-        JOIN left-side, and FULL JOIN either side; False for INNER and
-        for the FROM table when no outer join makes it nullable.
+        legitimately be all-NULL: True for a source whose own join is
+        LEFT/FULL, and for any source to the left of a later RIGHT/FULL
+        join (the FROM table included); False otherwise (#57).
 
         Miss-detection prefers the PK column when present: for a base-table
         PK (NOT NULL by definition) a matched row never carries a NULL there,
@@ -552,19 +552,34 @@ class Executor:
             return lambda row: tuple(row)
 
         # 2. JOINs → (left_obj, right_obj, ...).  Slices and nullability are
-        #    fixed by query shape, so precompute them once.  left_can_miss:
-        #    RIGHT/FULL make the FROM side nullable.  Per join, LEFT/FULL make
-        #    that join's right side nullable (RIGHT and INNER guarantee it
-        #    present — RIGHT preserves the right side, INNER requires the match).
+        #    fixed by query shape, so precompute them once.  PG associates
+        #    joins left to right, so a RIGHT/FULL join NULL-extends everything
+        #    to its left — the FROM table and every earlier join, INNER ones
+        #    included (#57).  A join's own LEFT/FULL makes its right side
+        #    nullable too.  This over-approximates (a strict INNER join after
+        #    the FULL can't really be NULL here, and WHERE/ON nullability is
+        #    not analysed), which is harmless for PK-bearing tables since a
+        #    matched row never has a NULL PK; see _object_or_none_if_miss.
         if b._joins:
             left_meta = b._table._meta
             left_n = len(left_meta.fields)
             left_can_miss = any(kind in ("RIGHT", "FULL") for kind, _, _ in b._joins)
+            # One reverse pass: later_outer[i] says whether any join after i
+            # is RIGHT/FULL.
+            later_outer: list[bool] = []
+            seen_outer = False
+            for kind, _jt, _on in reversed(b._joins):
+                later_outer.append(seen_outer)
+                seen_outer = seen_outer or kind in ("RIGHT", "FULL")
+            later_outer.reverse()
             plan: list[tuple[Any, int, int, bool]] = []
             offset = left_n
-            for kind, jt, _on in b._joins:
+            for (kind, jt, _on), nulled_later in zip(
+                b._joins, later_outer, strict=True
+            ):
                 n = len(jt._meta.fields)
-                plan.append((jt._meta, offset, offset + n, kind in ("LEFT", "FULL")))
+                can_miss = kind in ("LEFT", "FULL") or nulled_later
+                plan.append((jt._meta, offset, offset + n, can_miss))
                 offset += n
 
             def map_join(row: Any) -> Any:

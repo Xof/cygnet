@@ -38,6 +38,7 @@ from typing import Literal as TypeLiteral
 from .cte import CTE, Lateral, RecursiveCTE
 from .executor import Executor
 from .expression import SQLRenderable, _require_renderable
+from .ident import quote_ident
 from .predicate import Literal, Predicate, _All
 from .proxy import ColumnProxy, TableProxy
 
@@ -323,7 +324,8 @@ class SelectBuilder(_Builder):
         on a FROM table you don't want to swap.  Row-mapping returns
         ``(left_obj_or_None, right_obj)`` tuples; the left-side ``None``
         signals an unmatched right row (FROM PK was NULL in the joined
-        result).
+        result).  In a longer chain every source to the left of the RIGHT
+        JOIN, the FROM table and earlier joins alike, can come back None.
         """
         _check_table_source(table, "RIGHT_JOIN")
         self._joins.append(("RIGHT", table, ON))
@@ -335,7 +337,9 @@ class SelectBuilder(_Builder):
 
         Row-mapping returns ``(left_obj_or_None, right_obj_or_None)``
         tuples — at least one side is always non-None in any given row,
-        but you must check both when consuming the result.
+        but you must check both when consuming the result.  In a longer
+        chain every source to the left of the FULL JOIN, the FROM table
+        and earlier joins alike, can come back None.
         """
         _check_table_source(table, "FULL_JOIN")
         self._joins.append(("FULL", table, ON))
@@ -380,7 +384,12 @@ class SelectBuilder(_Builder):
 
         Semantically equivalent to a manual JOIN with an auto-generated ON:
         results are returned as tuples (left_obj, right_obj, ...), matching
-        the shape the caller gets from JOIN/LEFT_JOIN.
+        the shape the caller gets from JOIN/LEFT_JOIN.  FROM must be set
+        first.  If the target table is already in the query (a
+        self-referencing FK, or a second FK to the same table), it is joined
+        as ``Table(Target).AS("<table>_<fk column>")``, e.g.
+        ``nodes_parent_id``; reference its columns through an equally
+        aliased proxy.
         """
         return self._follow("INNER", fk_column)
 
@@ -399,8 +408,9 @@ class SelectBuilder(_Builder):
         metadata on the column to auto-generate the ON predicate, so the
         caller doesn't have to spell out the join condition manually.
         """
+        # TypeError like every other builder argument check (#69).
         if not isinstance(fk_column, ColumnProxy):
-            raise ValueError(f"{fk_column!r} is not a column proxy")
+            raise TypeError(f"{fk_column!r} is not a column proxy")
 
         field = fk_column._field
         if field.foreign_key is None:
@@ -415,8 +425,38 @@ class SelectBuilder(_Builder):
         # time — the simpler invariant lets _follow stay this short.
         target_proxy: TableProxy[Any] = TableProxy(field.foreign_key.target)
         # FK validation in _introspect() guarantees the target has a PK.
-        assert target_proxy._meta.pk is not None
-        target_pk_col = getattr(target_proxy, target_proxy._meta.pk.attr_name)
+        # An alias below shares the canonical proxy's meta, so this holds
+        # for it too.
+        target_pk = target_proxy._meta.pk
+        assert target_pk is not None
+
+        # #69: joining the canonical proxy when the target is already in the
+        # query (self-FK, a second FK to the same table) duplicates a
+        # relation name, which PG rejects, and makes the ON a tautology.
+        # Alias only on a collision so single-FOLLOW SQL stays unchanged.
+        # The scope check needs FROM, so FOLLOW can no longer precede it.
+        if self._table is None:
+            raise ValueError("FOLLOW/LEFT_FOLLOW requires FROM to be set first")
+        # Same reference names that FROM/JOIN emit (cf. the FOR UPDATE OF
+        # scope check in the executor).
+        in_scope = {self._table._sql_name}
+        in_scope.update(jt._sql_name for _kind, jt, _on in self._joins)
+        if target_proxy._sql_name in in_scope:
+            # Deterministic so callers can rebuild the same aliased proxy;
+            # the schema part is dropped because an alias cannot be dotted.
+            # AS() emits its argument verbatim, so quote here.
+            bare_table = target_proxy._meta.table_name.rsplit(".", 1)[-1]
+            alias = quote_ident(f"{bare_table}_{field.column_name}")
+            if alias in in_scope:
+                raise ValueError(
+                    f"FOLLOW of {field.attr_name} would alias "
+                    f"{target_proxy._meta.table_name} as {alias}, which is "
+                    f"already in this query; JOIN an explicitly aliased "
+                    f"proxy instead"
+                )
+            target_proxy = target_proxy.AS(alias)
+
+        target_pk_col = getattr(target_proxy, target_pk.attr_name)
         on_predicate = fk_column == target_pk_col
         self._joins.append((join_type, target_proxy, on_predicate))
         return self

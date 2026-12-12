@@ -91,7 +91,7 @@ class TestFollowMany:
 
     async def test_non_column_proxy_raises(self):
         db = FakeDB()
-        with pytest.raises(ValueError, match="not a column proxy"):
+        with pytest.raises(TypeError, match="not a column proxy"):
             await cygnet.follow_many(db, _orders(10), "customer_id")
 
     async def test_wrong_object_type_raises(self):
