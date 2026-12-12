@@ -70,7 +70,7 @@ class TestTableMeta:
             TableMeta(Keyless)
 
     def test_failed_introspection_evicts_cache(self):
-        """S26: a class that raises during _introspect must not leave a
+        """S26: a class that raises during introspection must not leave a
         half-built TableMeta entry in the cache.  Otherwise a subsequent
         TableMeta(cls) lookup would find a not-ready entry and, under the
         build lock, take it for this thread's own in-progress build — and

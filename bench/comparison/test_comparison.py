@@ -51,7 +51,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-# Skip the whole module if optional [bench] deps aren't installed.
+# Skip the whole module if the bench dependency group isn't installed.
 django = pytest.importorskip("django")
 sa = pytest.importorskip("sqlalchemy")
 asyncpg = pytest.importorskip("asyncpg")

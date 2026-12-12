@@ -21,3 +21,8 @@ Full review at `docs/reviews/review-20260429-175335.md`.
 
 OQ1 is resolved: the upsert `RETURNING` behaviour of `save()` is a deliberate
 choice, recorded in ADR 0037.
+
+OQ4 is resolved: `TableSourceProtocol` / `MetaProtocol` in `cygnet/expression.py`
+type the surface that `TableProxy`, `CTE`, `RecursiveCTE` and `Lateral` share, and the
+`# type: ignore` annotations in `cte.py` are gone. The Protocol is structural and not
+`runtime_checkable`, so conformance is checked by mypy only.

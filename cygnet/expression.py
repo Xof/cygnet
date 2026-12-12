@@ -139,19 +139,18 @@ class TableSourceProtocol(Protocol):
 # ── DB adapter contract ─────────────────────────────────────────────
 #
 # Cygnet's ``db`` parameter accepts anything that satisfies this
-# Protocol structurally.  PsycopgDB (the reference adapter in
-# cygnet/psycopg_db.py) and FakeDB (the test fixture in
-# tests/conftest.py) both conform without inheriting from it.
-# Custom adapters — say, an asyncpg wrapper or a tracing proxy —
-# only need to expose these members to be usable.
+# Protocol structurally.  PsycopgDB and AsyncpgDB (the reference
+# adapters) and FakeDB (the test fixture in tests/conftest.py) all
+# conform without inheriting from it; tests/test_adapter_protocol.py
+# asserts it.  Custom adapters — say, a tracing proxy — only need to
+# expose these members to be usable.
 #
 # Optional methods (``stream`` and ``column_defaults``) are
 # deliberately NOT on the Protocol: they're probed via ``hasattr``
 # at the consumer sites.  Adapters that don't implement them get
 # the historical behaviour (no streaming, no DEFAULT-aware INSERT
 # codegen).  If a third optional method ever shows up, the
-# capability-set pattern (S4 alt) becomes worth considering — for
-# now, two optionals stays under the documentation budget.
+# capability-set pattern (S4 alt) becomes worth considering.
 
 
 @runtime_checkable

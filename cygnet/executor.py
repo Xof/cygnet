@@ -6,11 +6,14 @@
 # the query via the db adapter, and optionally maps results back to
 # dataclass instances.
 #
-# This is the ONLY place in Cygnet where SQL strings get assembled —
-# every other layer (builders, predicates, proxies, JSON/array/FTS
-# helpers, CTEs) either holds state or contributes a render_sql()
-# fragment, but never produces a complete statement.  Concentrating
-# string assembly here means the $N renumbering invariant, the
+# This is the only place where query-builder statements (SELECT, INSERT,
+# UPDATE, DELETE) get assembled — every other layer (builders,
+# predicates, proxies, JSON/array/FTS helpers, CTEs) either holds state or
+# contributes a render_sql() fragment, but never produces a complete
+# statement.  The exceptions are fixed-shape strings with no builder state:
+# TRUNCATE and transaction control (BEGIN/SAVEPOINT/...) in __init__.py, and
+# the adapter-side catalog query in PsycopgDB.column_defaults.
+# Concentrating statement assembly here means the $N renumbering invariant, the
 # clause-ordering invariant, and the DEFAULT-aware INSERT codegen
 # all have exactly one place to live and be reasoned about.
 #
@@ -545,8 +548,10 @@ class Executor:
         _map_select (en-bloc) and stream_select call this once and apply the
         result to every row, so the two paths cannot diverge.
         """
-        # 1. Explicit columns → raw tuple (no object mapping); see the comment
-        #    in _render_select on why projected columns can't be reassembled.
+        # 1. Explicit columns → raw tuple (no object mapping).  Projected
+        #    columns are arbitrary renderables (functions, literals,
+        #    expressions), so no field→attribute mapping exists to rebuild a
+        #    dataclass from them.
         if b._columns:
             return lambda row: tuple(row)
 

@@ -10,9 +10,9 @@ This document synthesises the project's decision record and cites each decision 
 the id used in that record — the foundation/API/safety/parameter/DB/caching/
 composition/testing entries `F1`–`T4`, the "Trade-offs explicitly deferred" list,
 and the open questions `OQ1`–`OQ4` — so the narrative stays self-contained. (That
-record, the project's Architecture Decision Record, is maintained as a local
-internal artifact and is not checked into the repo; nothing here depends on having
-it.) The per-feature design rationale worth preserving has been folded into the
+record, the project's Architecture Decision Record, lives in
+[docs/adr/](docs/adr/README.md), one file per decision.) The per-feature
+design rationale worth preserving has been folded into the
 sections below; open issues live in the project's
 [GitHub issues](https://github.com/Xof/cygnet/issues).
 
@@ -400,11 +400,12 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
 - **The boolean-context proxy trap.** `if T.a == T.b:` does not compare anything —
   it's a truthy `Predicate`. There is no way to make this raise without losing the
   overloading premise, so it is a permanent sharp edge to watch for in review.
-- **CTE/Lateral duck-typing is unfinished.** `cte.py` stamps `ColumnProxy`
-  attributes onto itself with `# type: ignore`. The intended end state is a real
-  `TableSourceProtocol` (`OQ4`); until then the `type: ignore`s are the tell that
-  the surface is informal, and changing what the executor reads from a table source
-  means changing both `proxy.py` and `cte.py` in lockstep.
+- **CTE/Lateral duck-typing is structural, not inherited.** `cte.py` stamps `ColumnProxy`
+  attributes onto itself and shares a `TableProxy`-shaped surface with it, described by
+  `TableSourceProtocol` in `expression.py` (the resolution of `OQ4`). The Protocol is
+  checked by mypy only (it is not `runtime_checkable`), so changing what the executor
+  reads from a table source means changing the Protocol, `proxy.py` and `cte.py`
+  in lockstep.
 - **Foreign keys are validated eagerly at introspection time, and only ever target a
   PK.** When `meta` sees a `ForeignKey` it enforces three rules — the target is a
   dataclass class (checked at the call site, before the target's own `TableMeta` is
@@ -457,7 +458,7 @@ Grounded in the real structure (signatures are in the code — this is the *shap
   opt-in: implement `stream` to back `SelectBuilder.stream()` (return an async iterator
   that yields rows as they arrive), and `column_defaults` to enable DEFAULT-aware INSERTs.
 - **Add PK/FK/column semantics.** A passive marker in `annotations.py` plus the
-  `isinstance` branch that reads it in `meta._introspect`. Keep markers passive —
+  `isinstance` branch that reads it in `TableMeta._introspect_fields`. Keep markers passive —
   they must not mutate the dataclass.
 
 ---

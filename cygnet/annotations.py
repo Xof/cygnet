@@ -20,8 +20,8 @@ from .ident import check_not_prequoted, quote_table_name
 # users never construct one directly — they reference the DBKey / AppKey
 # singletons.  Two PK fields on the same model is a configuration error,
 # but a misconfigured user reusing the same singleton across fields would
-# otherwise quietly succeed; meta._introspect's "more than one primary
-# key" check catches that case.
+# otherwise quietly succeed; TableMeta._introspect_fields' "more than one
+# primary key" check catches that case.
 @dataclass(frozen=True)
 class _PrimaryKey:
     # "db" means the database assigns the value (e.g., SERIAL / IDENTITY);

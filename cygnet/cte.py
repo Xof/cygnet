@@ -17,8 +17,10 @@
 # none of that — it's "a name plus a column list" — so inheriting from
 # TableProxy would mean fighting the meta system to fake a dataclass.
 # Instead we expose the *minimum* surface the executor actually reads:
-#   _sql_name           → emitted as the FROM/JOIN identifier
-#   _meta.table_name    → fallback label used by some code paths
+#   _sql_name           → column qualifier (`name.col`; alias-aware on a
+#                         TableProxy, just the name here)
+#   _meta.sql_table     → emitted as the FROM/JOIN identifier
+#   _meta.table_name    → label for error messages
 #   _meta.fields        → list of FieldMeta-shaped records for projection
 #   _meta.pk            → None (CTEs have no PK; gates get/save paths)
 #   _meta.cls           → used only for error messages (cls.__name__)
@@ -164,8 +166,9 @@ class CTE:
         # checks `if jt._alias:` works against a CTE without crashing.
         # CTEs don't currently support .AS() — the WITH name is the alias.
         self._alias: str | None = None
-        # Stamp ColumnProxy-like attributes so `cte.id == 5` works.  Lazy-
-        # imported to avoid the circular dep proxy → predicate → cte.
+        # Stamp ColumnProxy-like attributes so `cte.id == 5` works.  The
+        # import is local only by habit: nothing in proxy → predicate →
+        # expression imports cte, so there is no cycle to avoid.
         # Why setattr instead of __getattr__: stamping makes the column
         # set fixed at construction time and observable via dir(), and
         # avoids the cost of intercepting *every* attribute lookup.  The

@@ -1,15 +1,15 @@
 # psycopg_db.py — Reference psycopg3 adapter for Cygnet's db protocol.
 #
-# Wraps a psycopg.AsyncConnection so it satisfies the adapter protocol
-# Cygnet expects: execute / execute_one / stream plus the
-# _in_transaction flag.  Cygnet generates $N placeholders (libpq native
-# style); every statement runs on a psycopg AsyncRawCursor, which sends
-# that text to the server unchanged, so PostgreSQL's own lexer decides
-# what is a parameter (#65).  There is deliberately no client-side
-# $N -> %s rewrite: a regex cannot tell a bind parameter from a `%`
-# operator, a `$1` inside a string literal or quoted identifier, or a
-# repeated/reordered reference, and each of those used to break.  Raw
-# cursors arrived in psycopg 3.2, hence the >=3.2 floor in pyproject.
+# Wraps a psycopg.AsyncConnection so it satisfies cygnet.DBAdapter:
+# execute / execute_one plus the _in_transaction / _transaction_task
+# attributes, and the optional stream / column_defaults methods.
+# Cygnet generates $N placeholders (libpq native style); every statement runs
+# on a psycopg AsyncRawCursor, which sends that text to the server unchanged,
+# so PostgreSQL's own lexer decides what is a parameter (#65).  There is
+# deliberately no client-side $N -> %s rewrite: a regex cannot tell a bind
+# parameter from a `%` operator, a `$1` inside a string literal or quoted
+# identifier, or a repeated/reordered reference, and each of those used to
+# break.  Raw cursors arrived in psycopg 3.2, hence the >=3.2 floor in pyproject.
 #
 # This module is the only place Cygnet itself imports psycopg, which
 # is why psycopg lives in the optional `[psycopg]` extra rather than
@@ -42,7 +42,7 @@ except ImportError as e:  # pragma: no cover — exercised via install matrix
         "extra:\n"
         "    pip install 'cygnet-orm[psycopg]'\n"
         "or bring your own adapter — Cygnet's db protocol is duck-typed "
-        "(see the docstring on PsycopgDB for the four required methods)."
+        "(see cygnet.DBAdapter for the required members)."
     ) from e
 
 from psycopg.pq import TransactionStatus
