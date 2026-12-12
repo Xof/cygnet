@@ -45,6 +45,16 @@ class TestWindowSQL:
         sql = expr.render_sql(params)
         assert sql == "rank() OVER (ORDER BY employees.salary ASC)"
 
+    def test_literal_order_key_keeps_explicit_desc(self):
+        """#70.1: OVER(order_by=[(lit(...), "DESC")]) must render the DESC."""
+        expr = f.row_number().OVER(order_by=[(cygnet.lit("a"), "DESC")])
+        assert expr.render_sql([]) == "row_number() OVER (ORDER BY a DESC)"
+
+    def test_literal_order_key_default_has_no_suffix(self):
+        """#70.1: a bare Literal key gets no implicit ASC appended."""
+        expr = f.row_number().OVER(order_by=[cygnet.lit("a DESC")])
+        assert expr.render_sql([]) == "row_number() OVER (ORDER BY a DESC)"
+
     def test_partition_only(self):
         params: list = []
         expr = f.count().OVER(partition_by=[EmployeeTable.dept])

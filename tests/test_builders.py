@@ -366,6 +366,22 @@ class TestLiteralSQL:
         )
         assert db.last_params == []
 
+    async def test_lit_in_order_by_with_desc_appends_desc(self):
+        """#70.1: an explicit DESC on a Literal sort key must not be dropped;
+        dropping it silently reversed the requested order."""
+        db = FakeDB(rows=[])
+        await (
+            cygnet.SELECT(db).FROM(AccountTable).ORDER_BY(cygnet.lit("name"), DESC=True)
+        )
+        assert db.last_sql.endswith(" ORDER BY name DESC")
+
+    async def test_lit_in_order_by_default_has_no_suffix(self):
+        """#70.1: only the implicit ASC is suppressed for a Literal, so a
+        literal carrying its own direction still renders verbatim."""
+        db = FakeDB(rows=[])
+        await cygnet.SELECT(db).FROM(AccountTable).ORDER_BY(cygnet.lit("name"))
+        assert db.last_sql.endswith(" ORDER BY name")
+
     async def test_is_null_in_order_by_with_desc_applies_direction(self):
         """ORDER_BY with a SuffixOp and DESC=True must append DESC.
 

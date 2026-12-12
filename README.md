@@ -785,9 +785,13 @@ await (
 combined = await (
     cygnet.SELECT(db, A.name).FROM(A)
     .UNION(cygnet.SELECT(db, B.name).FROM(B))
-    .ORDER_BY(cygnet.lit("name"))    # applies to the COMPOUND result
+    .ORDER_BY(A.name)                # applies to the COMPOUND result
     .LIMIT(100)
 )
+# After a set op, ORDER BY takes output columns only: a column proxy renders
+# as its bare column name, lit("name") / lit("1") pass through, and other
+# expressions raise ValueError (PostgreSQL rejects them there).
+# Chains evaluate left to right: a.UNION(b).INTERSECT(c) is (a ∪ b) ∩ c.
 
 # Other set ops: INTERSECT / INTERSECT_ALL / EXCEPT_ / EXCEPT_ALL.
 # (EXCEPT_ has a trailing underscore because `except` is a Python keyword.)

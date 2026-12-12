@@ -320,8 +320,9 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   underneath you (ADR `P1` footgun; `OQ3`). Window-frame strings share the
   "interpolated verbatim, trusted" property.
 - **`ORDER_BY` appends `ASC`/`DESC` unless the renderable opts out.** The executor
-  checks a `_renders_own_direction` flag and skips the suffix when it's set; `Literal`
-  sets it (so `lit("created_at DESC")` controls its own direction), while `ColumnProxy`,
+  checks a `_renders_own_direction` flag and skips the implicit `ASC` when it's set;
+  `Literal` sets it (so `lit("created_at DESC")` controls its own direction), but an
+  explicit `DESC` is still appended (#70.1), while `ColumnProxy`,
   `op()` results, and `SuffixOp` all take the suffix. The earlier "only `ColumnProxy`
   gets the suffix" rule silently dropped `DESC` from `op()` expressions — so the flag
   is the fix, and a new direction-bearing renderable in `ORDER_BY` must set it or it

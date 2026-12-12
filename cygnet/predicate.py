@@ -292,9 +292,11 @@ class Literal:
     sql: str
 
     # ORDER_BY opt-out: a Literal's SQL string may already contain ASC/DESC
-    # (e.g., cygnet.lit("created_at DESC")), so the executor must not append
-    # another direction.  Other renderables — ColumnProxy, op(...) results,
-    # SuffixOp — get the direction appended.
+    # (e.g., cygnet.lit("created_at DESC")), so the executor does not append
+    # the implicit ASC.  An explicit DESC is still appended (#70.1); a literal
+    # that also carries a direction then fails loudly in PG instead of the
+    # order being silently reversed.  Other renderables — ColumnProxy,
+    # op(...) results, SuffixOp — get either direction appended.
     _renders_own_direction = True
 
     def render_sql(self, params: list[Any]) -> str:

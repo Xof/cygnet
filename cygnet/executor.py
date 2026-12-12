@@ -381,21 +381,57 @@ class Executor:
         # builder's compound-level ORDER BY into a syntax error.  The left
         # builder stays unparenthesised: its trailing clauses are the
         # compound-level ones, emitted just below, per the documented contract.
+        #
+        # #60: PG binds INTERSECT tighter than UNION / EXCEPT, so a flat
+        # `a UNION (b) INTERSECT (c)` would evaluate as `a UNION (b INTERSECT
+        # c)`.  The builder promises left-to-right evaluation, so when an
+        # INTERSECT follows a UNION / EXCEPT not yet grouped, the accumulated
+        # left side is parenthesised.  Only that case needs it: same-precedence
+        # ops and INTERSECT-then-UNION already associate left in PG.  The WITH
+        # list stays outside the parens so later operands keep CTE scope.
+        low_prec_pending = False
         for op_kw, other in b._set_ops:
             other_sql = self._render_select(other, params)
+            is_intersect = op_kw.startswith("INTERSECT")
+            if is_intersect and low_prec_pending:
+                sql = f"{cte_prefix}({sql[len(cte_prefix) :]})"
+                low_prec_pending = False
+            elif not is_intersect:
+                low_prec_pending = True
             sql += f" {op_kw} ({other_sql})"
 
         if b._order:
             order_parts: list[str] = []
             for c, d in b._order:
-                rendered = c.render_sql(params)
+                if b._set_ops:
+                    # #60: a trailing ORDER BY binds to the compound, where PG
+                    # accepts only output-column names or ordinals.  A column
+                    # proxy names its output column unqualified; a Literal is
+                    # the escape hatch for ordinals / aliases; any other
+                    # expression is rejected by PG unconditionally, so fail
+                    # here with a pointer rather than at execution.
+                    if isinstance(c, ColumnProxy):
+                        rendered = quote_ident(c._field.column_name)
+                    elif getattr(c, "_renders_own_direction", False):
+                        rendered = c.render_sql(params)
+                    else:
+                        raise ValueError(
+                            "ORDER BY after UNION/INTERSECT/EXCEPT accepts only "
+                            "output columns (a column proxy, or lit() with a "
+                            "column name or ordinal); PostgreSQL rejects "
+                            "expressions here, so move the set operation into a "
+                            "subquery or CTE"
+                        )
+                else:
+                    rendered = c.render_sql(params)
                 # Append ASC/DESC unless the renderable opts out.  Literal
-                # opts out because its SQL may already include a direction
-                # (e.g., cygnet.lit("created_at DESC")); ColumnProxy, op()
-                # results, and SuffixOp all want the suffix.  The previous
-                # rule (only ColumnProxy gets the suffix) silently dropped
-                # DESC for op() expressions in ORDER BY.
-                if not getattr(c, "_renders_own_direction", False):
+                # opts out of the implicit ASC because its SQL may already
+                # include a direction (e.g., cygnet.lit("created_at DESC")),
+                # but an explicit DESC is always appended (#70.1): dropping it
+                # silently reversed the order, whereas a literal that also
+                # carries a direction fails loudly in PG.  ColumnProxy, op()
+                # results, and SuffixOp take either suffix.
+                if d != "ASC" or not getattr(c, "_renders_own_direction", False):
                     rendered += f" {d}"
                 order_parts.append(rendered)
             sql += f" ORDER BY {', '.join(order_parts)}"

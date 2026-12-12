@@ -540,9 +540,15 @@ class SelectBuilder(_Builder):
     # ── Set operations ────────────────────────────────────────────────────
     # Each method appends (keyword, other) to _set_ops.  The executor
     # emits the left SELECT, then each set op + the other SELECT, in
-    # the order they were chained.  ORDER BY / LIMIT / OFFSET on the
-    # left builder apply to the COMPOUND (PG syntax: trailing ORDER BY
-    # binds to the whole set-op chain, not the last operand).
+    # the order they were chained.  Chained set ops evaluate left to
+    # right: the executor parenthesises the accumulated left side whenever
+    # PG's higher INTERSECT precedence would otherwise regroup it (#60).
+    # Use an explicit nested builder (a.UNION(b.INTERSECT(c))) for any
+    # other grouping.  ORDER BY / LIMIT / OFFSET on the left builder apply
+    # to the COMPOUND (PG syntax: trailing ORDER BY binds to the whole
+    # set-op chain, not the last operand), where only output columns are
+    # accepted: a column proxy renders as its bare column name, lit()
+    # passes through, and any other expression raises ValueError.
 
     def UNION(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
         self._set_ops.append(("UNION", other))
