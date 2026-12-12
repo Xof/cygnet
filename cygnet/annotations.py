@@ -58,8 +58,14 @@ def Column(name: str) -> _Column:  # noqa: N802
 @dataclass(frozen=True)
 class _ForeignKey:
     # The target dataclass whose primary key this field references.
-    # Resolved lazily by meta.py via get_type_hints(include_extras=True),
-    # so forward references and circular imports are not a problem.
+    # Resolved lazily by meta.py via get_type_hints(include_extras=True).
+    # A forward or self reference needs the annotation itself to be evaluated
+    # lazily: on Python 3.12/3.13 that means `from __future__ import
+    # annotations` (or quoting the whole annotation), since an eagerly
+    # evaluated one raises NameError in the class body; 3.14 defers
+    # evaluation by default.  A string *target* such as ForeignKey("Parent")
+    # is not supported on any version: get_type_hints does not evaluate
+    # strings nested inside Annotated metadata, so meta.py rejects it.
     target: type
 
 

@@ -345,31 +345,45 @@ class TableMeta:
         # Pass 2 (B9): validate each FK against its target.  Runs AFTER
         # self._initialised is set, so a self- or mutually-referential target
         # resolves to an already-built meta (PK present) via the __init__ guard
-        # instead of recursing.  Introspecting the target also validates it is a
-        # dataclass with a PK; both raise here if not.
+        # instead of recursing.  The call-site guard below rejects a target that
+        # is not a dataclass type; introspecting the target then adds the PK
+        # check and the target's own structural checks, raising here if not.
         for fm in self.fields:
             fk_meta = fm.foreign_key
             if fk_meta is None:
                 continue
-            # Reject a non-class target HERE, before TableMeta() sees it:
-            # __new__ would cache a half-built entry for it and __init__ reads
-            # target_cls.__name__ (for the default table name) ahead of its own
-            # evicting try/except, so `int | None` or `42` would escape as an
-            # AttributeError and leak that entry.  Raising here keeps the bad
-            # target out of TableMeta entirely, and the error is evicted with
+            # Reject a non-class target HERE, before TableMeta() sees it.
+            # TableMeta(target) would reject it too, and evict its own entry,
+            # but its message names only the target; raising here names the
+            # model and field that hold the bad reference, and keeps the
+            # target out of the cache entirely.  The error is evicted with
             # this model by the caller's try/except.
             target = fk_meta.target
+            # get_type_hints never evaluates strings nested inside Annotated
+            # metadata, so ForeignKey("Parent") arrives here as the str itself.
+            # Resolving it would be a feature (which namespace?); instead say
+            # so plainly, since "is not a dataclass" misleads for a name that
+            # does denote a dataclass.
+            if isinstance(target, str):
+                raise TypeError(
+                    f"{self.cls.__name__}.{fm.attr_name}: foreign key target "
+                    f"{target!r} is a string; string targets are not supported. "
+                    f"Pass the class itself — for a forward or self reference, "
+                    f"add `from __future__ import annotations` and write the "
+                    f"class name unquoted"
+                )
             if not (isinstance(target, type) and dataclasses.is_dataclass(target)):
                 raise TypeError(
                     f"{self.cls.__name__}.{fm.attr_name}: foreign key target "
                     f"{_type_name(target)} is not a dataclass"
                 )
             target_meta = TableMeta(target)
-            if target_meta.pk is None:
-                raise TypeError(
-                    f"{self.cls.__name__}.{fm.attr_name}: foreign key target "
-                    f"{fk_meta.target.__name__} has no primary key"
-                )
+            # Cannot fail: a PK-less target already raised from its own
+            # _introspect_fields, and a cached meta is either fully built or
+            # mid-build past pass 1 (self-/mutual reference), which guarantees
+            # pk is set — failed builds are evicted.  Kept as an assert for
+            # mypy's narrowing of target_meta.pk below.
+            assert target_meta.pk is not None
             # Unwrap Optional on BOTH sides.  `int | None` is the natural
             # annotation for a database-assigned key (None until INSERT), so a
             # non-null FK legitimately targets a nullable PK; unwrapping only
