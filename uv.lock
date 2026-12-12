@@ -182,7 +182,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "asyncpg", marker = "extra == 'asyncpg'", specifier = ">=0.29" },
-    { name = "psycopg", extras = ["binary"], marker = "extra == 'psycopg'", specifier = ">=3.1" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'psycopg'", specifier = ">=3.2" },
 ]
 provides-extras = ["psycopg", "asyncpg"]
 
@@ -190,14 +190,14 @@ provides-extras = ["psycopg", "asyncpg"]
 bench = [
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "django", specifier = ">=5" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pytest-benchmark", specifier = ">=4" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
 ]
 dev = [
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "mypy", specifier = ">=1.10" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.23" },
     { name = "pytest-cov", specifier = ">=5.0" },

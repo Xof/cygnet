@@ -45,8 +45,10 @@ Issues = "https://github.com/Xof/cygnet/issues"
 # users who want PsycopgDB out of the box; bare `pip install cygnet-orm`
 # omits it for projects shipping a custom adapter (asyncpg, a wrapper
 # around an HTTP DB gateway, etc.).
+# 3.2 is the floor because PsycopgDB runs every statement on
+# AsyncRawCursor (native $N placeholders), which psycopg 3.2 introduced.
 psycopg = [
-    "psycopg[binary]>=3.1",
+    "psycopg[binary]>=3.2",
 ]
 # asyncpg adapter dependency.  `pip install cygnet-orm[asyncpg]` for users who
 # want AsyncpgDB (the native asyncpg adapter) out of the box.  asyncpg speaks
@@ -67,7 +69,7 @@ dev = [
     # Reference adapter is needed for integration tests and for the
     # DBAdapter conformance test (tests/test_adapter_protocol.py).  Pinned to
     # the same floor as the [psycopg] extra; keep these in sync.
-    "psycopg[binary]>=3.1",
+    "psycopg[binary]>=3.2",
     # asyncpg adapter + its integration tests (tests/integration/test_asyncpg_adapter).
     "asyncpg>=0.29",
 ]
@@ -82,7 +84,7 @@ bench = [
     # needs even though our async path goes through psycopg3 directly.
     "sqlalchemy[asyncio]>=2.0",
     # bench/test_e2e.py wraps a real PG connection with PsycopgDB.
-    "psycopg[binary]>=3.1",
+    "psycopg[binary]>=3.2",
     # asyncpg powers the cygnet/asyncpg and SQLAlchemy/asyncpg comparison columns.
     "asyncpg>=0.29",
 ]

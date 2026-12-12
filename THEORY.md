@@ -212,7 +212,7 @@ Cygnet's read-throughput work is round-trip *reduction*, not decode speed:
 `follow_many` collapses the N+1 FK-navigation loop (`[follow(o) for o in objs]`) into one
 `WHERE pk = ANY($1)` query and re-associates the targets by PK; the same `= ANY(array)`
 shape batches any by-key fetch (one array parameter, no `IN`-length limit); and
-`.stream()` trades a buffered result set for a server-side cursor. Connection pooling and
+`.stream()` trades a buffered result set for rows delivered as they are produced. Connection pooling and
 projection narrowing live in the application and the adapter, not in core — consistent
 with the duck-typed `db` protocol that keeps Cygnet out of the connection-management
 business.
@@ -237,10 +237,11 @@ detail.
 - **Async only (`F4`).** Dual sync/async APIs double the surface and test matrix
   (SQLAlchemy's path). Single-mode keeps the codebase small; sync users adapt via
   `asyncio.run`/`anyio`.
-- **`$N` placeholders, not `%s` (`P1`).** Rendered SQL uses libpq-native `$1, $2`;
-  the psycopg adapter translates to `%s` at the edge with a regex. Chosen for
-  readability in logs and parity with `EXPLAIN`. The cost is a real footgun — see
-  "Where the bodies are buried".
+- **`$N` placeholders, not `%s` (`P1`).** Rendered SQL uses libpq-native `$1, $2`.
+  Chosen for readability in logs and parity with `EXPLAIN`. The psycopg adapter
+  once translated to `%s` at the edge with a regex, which mis-handled `%`
+  operators, `$1` inside literals, and repeated or reordered references; it now
+  runs on psycopg's `AsyncRawCursor` (psycopg ≥ 3.2), which takes `$N` natively.
 - **Safety rails that fail loudly (`S1`–`S4`).** `UPDATE`/`DELETE` without `WHERE`
   raises; `AppKey`+`None` raises; empty `SET` raises; unknown kwargs raise. The
   unifying principle: a *silent no-op is the dangerous kind of safety rail* because
@@ -252,8 +253,7 @@ detail.
   install stays driver-free and a project pulls only the driver it uses.
 - **The asyncpg adapter, and "Approach A" (recent; postdates the original ADR).**
   asyncpg is not DB-API 2.0, but it speaks libpq's native `$N` placeholders — exactly
-  what Cygnet emits — so `AsyncpgDB` does *no* `$N`→`%s` translation (the psycopg
-  adapter's one edge cost simply disappears). The open design question was asyncpg's
+  what Cygnet emits — so `AsyncpgDB` does *no* placeholder translation. The open design question was asyncpg's
   `Record` rows, which are not plain tuples. **Approach A** converts each
   `Record`→`tuple` at the adapter boundary, so the positional `row_builder` above runs
   unchanged; the rejected **Approach B** would be a `Record`-consuming codegen builder
@@ -317,10 +317,10 @@ non-obvious ones:
 
 The honest section — sharp edges, intentional-looking-bugs, and real debt.
 
-- **`lit()` is a triple hazard.** It is raw (no parameterisation), trusted (never
-  build it from user input — SQL injection), *and* its text still flows through the
-  adapter's `$N`→`%s` regex, so a literal containing `$1` or `%` gets rewritten
-  underneath you (ADR `P1` footgun; `OQ3`). Window-frame strings share the
+- **`lit()` is a double hazard.** It is raw (no parameterisation) and trusted (never
+  build it from user input — SQL injection). (The third hazard, a `$1` or `%` in it
+  being rewritten by the psycopg adapter's regex — ADR `P1` footgun, `OQ3` — went
+  away with the switch to `AsyncRawCursor`.) Window-frame strings share the
   "interpolated verbatim, trusted" property.
 - **`ORDER_BY` appends `ASC`/`DESC` unless the renderable opts out.** The executor
   checks a `_renders_own_direction` flag and skips the implicit `ASC` when it's set;
@@ -415,11 +415,6 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   column), `follow()` and the auto-generated `FOLLOW` ON-condition can assume a single
   PK attribute; FK-to-non-PK-column and composite FKs are out of scope by construction,
   not omission.
-- **The `$N`→`%s` translation assumes ordered consumption.** psycopg consumes params
-  in list order, which matches the order Cygnet appends them; a hypothetical
-  out-of-order render (`$2` before `$1`) would break it. The left-to-right invariant
-  is what keeps this safe — the translator has no SQL awareness of its own. (asyncpg
-  sidesteps this entirely: it takes `$N` natively, so `AsyncpgDB` does no translation.)
 - **The asyncpg adapter is a deliberate first cut.** It implements only the two
   required protocol methods. No `stream`, so `AsyncpgDB` can't back
   `SelectBuilder.stream()`. No `column_defaults`, which has a concrete consequence: a
@@ -460,7 +455,7 @@ Grounded in the real structure (signatures are in the code — this is the *shap
   copy `psycopg_db.py` or `asyncpg_db.py` as the template, and use
   `isinstance(adapter, DBAdapter)` to check shape. The two optional methods are
   opt-in: implement `stream` to back `SelectBuilder.stream()` (return an async iterator
-  over a server-side cursor), and `column_defaults` to enable DEFAULT-aware INSERTs.
+  that yields rows as they arrive), and `column_defaults` to enable DEFAULT-aware INSERTs.
 - **Add PK/FK/column semantics.** A passive marker in `annotations.py` plus the
   `isinstance` branch that reads it in `meta._introspect`. Keep markers passive —
   they must not mutate the dataclass.

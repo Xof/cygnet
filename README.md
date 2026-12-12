@@ -845,30 +845,33 @@ diff = await (
 
 ```python
 # `async for ...` instead of `await ...`: rows arrive one at a time
-# from a server-side portal cursor, so the full result set never lives
-# in process memory.
-async with cygnet.transaction(db) as tx:
-    async for entry in (
-        cygnet.SELECT(tx)
-        .FROM(LogTable)
-        .WHERE(LogTable.account_id == 42)
-        .ORDER_BY(LogTable.id)
-        .stream()
-    ):
-        process(entry)
+# as the server produces them, so the full result set never lives in
+# process memory.
+async for entry in (
+    cygnet.SELECT(db)
+    .FROM(LogTable)
+    .WHERE(LogTable.account_id == 42)
+    .ORDER_BY(LogTable.id)
+    .stream()
+):
+    process(entry)
 ```
 
-PostgreSQL portal cursors require a transaction (or autocommit off),
-so streaming is typically wrapped in `cygnet.transaction(db)`. The db
-adapter must implement an async `stream(sql, params)` method;
-psycopg's `cursor.stream()` is the reference implementation — see
-`cygnet/psycopg_db.py`.
+The db adapter must implement an async `stream(sql, params)` method;
+`PsycopgDB.stream` is the reference implementation — see
+`cygnet/psycopg_db.py`. It uses psycopg's `cursor.stream()` (libpq
+single-row mode), which needs no transaction; streaming inside
+`cygnet.transaction(db)` works too.
 
 If you `break` out of the `async for` early, wrap the loop in
-`contextlib.aclosing(...)` (or rely on the enclosing `cygnet.transaction(db)`
-block, whose commit/rollback drops the server-side portal) so the cursor
-closes deterministically — a bare `break` leaves cleanup to garbage
-collection, which can't run an async close.
+`contextlib.aclosing(...)` so the stream's cleanup runs before your next
+statement — a bare `break` leaves cleanup to garbage collection, which
+can run it late. Stopping early cancels the query; inside a transaction,
+`PsycopgDB` runs the stream under a savepoint and, if that cancel aborted
+the transaction, rolls back to it on early exit, so the rest of the
+transaction survives. If a late cleanup
+does abort the enclosing transaction, `PsycopgDB` raises at `COMMIT`
+instead of letting PostgreSQL silently turn it into a `ROLLBACK`.
 
 ### Window functions
 
@@ -1078,14 +1081,23 @@ then:
 import psycopg
 from cygnet.psycopg_db import PsycopgDB
 
-conn = await psycopg.AsyncConnection.connect("postgresql://...")
+conn = await psycopg.AsyncConnection.connect("postgresql://...", autocommit=True)
 db = PsycopgDB(conn)
 accounts = await cygnet.SELECT(db).FROM(AccountTable)
 ```
 
-`PsycopgDB` translates Cygnet's `$N` placeholders to psycopg's `%s`,
-implements all four protocol methods (including `stream()` via portal
-cursor), and tracks `_in_transaction` for `cygnet.transaction()`.
+The connection must use `autocommit=True`: `cygnet.transaction()` issues
+its own `BEGIN`/`COMMIT`, and without autocommit psycopg holds every
+statement in an implicit transaction, so writes outside
+`cygnet.transaction()` are lost on close. `PsycopgDB` emits a
+`RuntimeWarning` for a non-autocommit connection.
+
+`PsycopgDB` runs statements on psycopg's `AsyncRawCursor` (psycopg 3.2 or
+later), which sends Cygnet's `$N` placeholders to the server unchanged, so
+`%` operators and `$1` inside literals need no escaping. (A
+`cursor_factory` set on the connection is not used.) It implements all
+four protocol methods (including `stream()` via libpq single-row mode),
+and tracks `_in_transaction` for `cygnet.transaction()`.
 
 Importing `cygnet.psycopg_db` without the extra installed raises a
 clear `ImportError` pointing at the install command — Cygnet's core

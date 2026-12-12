@@ -1,0 +1,212 @@
+# test_psycopg_adapter.py — Live PostgreSQL checks for PsycopgDB's SQL
+# handling (#65) and early-exit streaming inside a transaction (#61).
+#
+# #65: statements run on AsyncRawCursor, so `%` (the modulo operator, a
+# `%` inside a literal or a quoted identifier), repeated or reordered `$N`,
+# and `$1` inside a literal must all reach the server intact; the former
+# regex translation broke each of them.  #61: leaving a large stream early
+# inside cygnet.transaction used to abort the transaction, and the COMMIT
+# then silently rolled back every earlier write.
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import gc
+from contextlib import aclosing
+from typing import Annotated
+
+import psycopg
+import pytest
+from psycopg.pq import TransactionStatus
+
+import cygnet
+from cygnet.annotations import Column, DBKey
+from cygnet.psycopg_db import PsycopgDB
+from tests.integration.conftest import DSN
+
+pytestmark = pytest.mark.integration
+
+
+@cygnet.table("pa_nums")
+@dataclasses.dataclass
+class PNum:
+    id: Annotated[int | None, DBKey] = None
+    a: int = 0
+
+
+# "pct%" is quoted on render; cost$1 matches the bare-identifier pattern and
+# is emitted unquoted, so its "$1" sits in the SQL text as-is.
+@cygnet.table("pa_odd")
+@dataclasses.dataclass
+class POdd:
+    id: Annotated[int | None, DBKey] = None
+    pct: Annotated[int, Column("pct%")] = 0
+    cost: Annotated[int, Column("cost$1")] = 0
+
+
+@cygnet.table("pa_big")
+@dataclasses.dataclass
+class PBig:
+    id: Annotated[int, DBKey]
+
+
+NT = cygnet.Table(PNum)
+OT = cygnet.Table(POdd)
+BT = cygnet.Table(PBig)
+
+# Large enough that rows are still pending when the consumer stops, which
+# is when psycopg's cancel reaches the server; small results never hit it.
+BIG = 100_000
+
+
+@pytest.fixture(scope="module")
+async def db(conn):
+    await conn.execute("CREATE TEMP TABLE pa_nums (id SERIAL PRIMARY KEY, a INT)")
+    await conn.execute(
+        'CREATE TEMP TABLE pa_odd (id SERIAL PRIMARY KEY, "pct%" INT, "cost$1" INT)'
+    )
+    await conn.execute("CREATE TEMP TABLE pa_big (id INT PRIMARY KEY)")
+    await conn.execute(f"INSERT INTO pa_big SELECT generate_series(1, {BIG})")
+    yield PsycopgDB(conn)
+
+
+@pytest.fixture
+async def own_db():
+    """A PsycopgDB on its own connection, opened in the test's event loop.
+
+    The bare-break tests make statements wait on psycopg's connection lock,
+    which binds that asyncio.Lock to the current loop; on the shared
+    module-scoped connection the next such test, in a new loop, would fail.
+    """
+    async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as c:
+        await c.execute("CREATE TEMP TABLE pa_nums (id SERIAL PRIMARY KEY, a INT)")
+        yield PsycopgDB(c)
+
+
+@pytest.fixture(autouse=True)
+async def clean(db):
+    await db.execute("DELETE FROM pa_nums")
+    await db.execute("DELETE FROM pa_odd")
+
+
+class TestSqlPassThrough:
+    async def test_modulo_operator_in_where(self, db):
+        await cygnet.INSERT(db).INTO(NT).BULK_VALUES([PNum(a=i) for i in range(1, 5)])
+        odd = await cygnet.SELECT(db, NT.a).FROM(NT).WHERE(NT.a % 2 == 1).ORDER_BY(NT.a)
+        assert odd == [(1,), (3,)]
+
+    async def test_percent_in_literal_without_params(self, db):
+        assert await db.execute("SELECT 'a%b'") == [("a%b",)]
+
+    async def test_repeated_and_reordered_placeholders(self, db):
+        rows = await db.execute(
+            "SELECT $2::text, $1::text, $1::text", ["first", "second"]
+        )
+        assert rows == [("second", "first", "first")]
+
+    async def test_dollar_and_percent_inside_lit_literal(self, db):
+        await cygnet.create(db, PNum(a=1))
+        rows = await (
+            cygnet.SELECT(db, cygnet.lit("'$1 % text'"), NT.a).FROM(NT).WHERE(NT.a == 1)
+        )
+        assert rows == [("$1 % text", 1)]
+
+    async def test_identifiers_containing_percent_and_dollar(self, db):
+        obj = POdd(pct=5, cost=7)
+        await cygnet.create(db, obj)
+        assert obj.id is not None
+        await cygnet.UPDATE(db).SET(OT, cost=8).WHERE(OT.pct == 5)
+        assert await cygnet.SELECT(db).FROM(OT) == [POdd(id=obj.id, pct=5, cost=8)]
+
+
+class TestExecuteOne:
+    async def test_returns_none_for_update_without_returning(self, db):
+        assert await db.execute_one("UPDATE pa_nums SET a = a WHERE false") is None
+
+
+class TestAutocommit:
+    async def test_non_autocommit_connection_warns(self):
+        async with await psycopg.AsyncConnection.connect(DSN) as c:
+            with pytest.warns(RuntimeWarning, match="autocommit=True"):
+                PsycopgDB(c)
+
+
+class TestStreamEarlyExitInTransaction:
+    async def test_adapter_stream_early_exit_keeps_earlier_writes(self, db, conn):
+        async with cygnet.transaction(db) as tx:
+            await cygnet.create(tx, PNum(a=1000))
+            async with aclosing(tx.stream(f"SELECT generate_series(1, {BIG})")) as rows:
+                async for _ in rows:
+                    break
+            # The stream's savepoint rollback has already run.
+            assert conn.info.transaction_status == TransactionStatus.INTRANS
+        assert await db.execute("SELECT a FROM pa_nums") == [(1000,)]
+
+    async def test_builder_stream_early_exit_keeps_earlier_writes(self, db):
+        async with cygnet.transaction(db) as tx:
+            await cygnet.create(tx, PNum(a=2000))
+            async with aclosing(cygnet.SELECT(tx).FROM(BT).stream()) as rows:
+                async for big in rows:
+                    assert isinstance(big, PBig)
+                    break
+        assert await db.execute("SELECT a FROM pa_nums") == [(2000,)]
+
+    async def test_bare_break_then_write_keeps_the_write(self, own_db):
+        """Without aclosing, the stream's cleanup runs late, from the GC
+        finalizer, after the caller's next write; it must not roll that
+        write back."""
+        async with cygnet.transaction(own_db) as tx:
+            await cygnet.create(tx, PNum(a=1))
+            async for _ in cygnet.SELECT(tx).FROM(NT).stream():
+                break
+            await cygnet.create(tx, PNum(a=2))
+        assert sorted(await own_db.execute("SELECT a FROM pa_nums")) == [(1,), (2,)]
+
+    async def test_bare_break_before_commit_is_clean(self, own_db):
+        """A late cleanup that runs after COMMIT finds its savepoint gone
+        with the transaction; that must neither fail nor log an error."""
+        errors: list[dict[str, object]] = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: errors.append(ctx))
+        try:
+            async with cygnet.transaction(own_db) as tx:
+                await cygnet.create(tx, PNum(a=5))
+                async for _ in tx.stream("SELECT generate_series(1, 3)"):
+                    break
+            for _ in range(5):
+                await asyncio.sleep(0)
+            gc.collect()
+        finally:
+            loop.set_exception_handler(previous)
+        assert errors == []
+        assert await own_db.execute("SELECT a FROM pa_nums") == [(5,)]
+
+    async def test_stream_inside_transaction_fully_consumed(self, db):
+        async with cygnet.transaction(db) as tx:
+            await cygnet.create(tx, PNum(a=3))
+            n = 0
+            async for _ in tx.stream("SELECT generate_series(1, 50)"):
+                n += 1
+        assert n == 50
+        assert await db.execute("SELECT a FROM pa_nums") == [(3,)]
+
+    async def test_stream_early_exit_outside_transaction(self, db, conn):
+        async with aclosing(db.stream(f"SELECT generate_series(1, {BIG})")) as rows:
+            async for _ in rows:
+                break
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert await db.execute("SELECT 1") == [(1,)]
+
+    async def test_commit_of_aborted_transaction_raises(self, db, conn):
+        """A caught SQL error leaves the transaction aborted; its COMMIT is
+        executed by PG as ROLLBACK and must not look like success."""
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction):
+            async with cygnet.transaction(db) as tx:
+                await cygnet.create(tx, PNum(a=4000))
+                with pytest.raises(psycopg.errors.DivisionByZero):
+                    await tx.execute("SELECT 1/0")
+        assert db._in_transaction is False
+        assert conn.info.transaction_status == TransactionStatus.IDLE
+        assert await db.execute("SELECT a FROM pa_nums") == []

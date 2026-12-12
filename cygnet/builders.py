@@ -727,16 +727,16 @@ class SelectBuilder(_Builder):
 
         Use as `async for row in builder.stream()`.  Requires the db
         adapter to implement an async `stream(sql, params)` method
-        (psycopg's portal-cursor approach is the reference).  PG portal
-        cursors must run inside a transaction, so typical usage wraps
-        this in `async with cygnet.transaction(db)`.
+        (PsycopgDB's, built on psycopg's single-row mode, is the
+        reference; it needs no transaction).
 
-        Early exit (S32): this is an async generator holding a server-side
-        cursor.  If you `break` out of the loop before exhausting it, wrap the
-        loop in `contextlib.aclosing(...)` — or keep it inside the
-        `cygnet.transaction(db)` block, whose commit/rollback drops the portal
-        — so the cursor closes deterministically.  A bare `break` otherwise
-        leaves cleanup to garbage collection, which cannot run an async close.
+        Early exit (S32, #61): this is an async generator holding the
+        connection.  If you `break` out of the loop before exhausting it,
+        wrap the loop in `contextlib.aclosing(...)` so the adapter's
+        cleanup runs before your next statement.  A bare `break` leaves
+        that cleanup to garbage collection, which can run it late; if that
+        late cleanup aborts an enclosing transaction, PsycopgDB raises at
+        COMMIT rather than losing the transaction's writes silently.
         """
         return Executor(self._db).stream_select(self)
 

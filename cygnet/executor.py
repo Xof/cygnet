@@ -36,10 +36,9 @@
 #     builder's method-call order.  Builders just collect state.
 #   - Transactions are NOT this module's concern.  cygnet.transaction() in
 #     __init__.py flips db._in_transaction and issues BEGIN/SAVEPOINT; the
-#     Executor only calls db.execute / db.execute_one.  The one exception
-#     is stream_select: PG portal cursors require a transaction, but the
-#     check is on the *adapter's* side (psycopg raises), not here —
-#     stream_select just passes the call through.
+#     Executor only calls db.execute / db.execute_one, plus db.stream for
+#     stream_select, which passes the call through; making an early exit
+#     safe inside a transaction is the adapter's job (PsycopgDB.stream).
 
 from __future__ import annotations
 
@@ -79,12 +78,14 @@ def _check_conflict_column(col: ColumnProxy[Any], meta: Any, where: str) -> None
 
 
 class Executor:
-    # Process-wide cache of "which columns on table T carry a non-NULL DEFAULT
-    # clause?".  Outer mapping is a WeakKeyDictionary keyed by the db
-    # adapter instance — when the adapter is GC'd the entry evicts
+    # Process-wide cache of "which columns on table T get a server-supplied
+    # value when omitted?" (a non-NULL DEFAULT clause or an identity column;
+    # see the adapter's column_defaults).  Outer mapping is a
+    # WeakKeyDictionary keyed by the db adapter instance — when the
+    # adapter is GC'd the entry evicts
     # automatically, avoiding the stale-entry hazard of an id()-based key
     # (memory addresses get reused).  Inner dict maps table_name -> set
-    # of DEFAULT-having column names.
+    # of such column names.
     #
     # The cache lives at class level (not instance level) because Executor
     # is short-lived — one per .sql() / .__await__() call — and we want
@@ -230,9 +231,7 @@ class Executor:
 
     async def run_select(self, b: Any) -> list[Any]:
         # No transaction handling here: SELECT is read-only and the adapter
-        # decides whether it needs to be inside a transaction.  Contrast
-        # with stream_select, which has a documented transaction
-        # requirement on the PG-portal side.
+        # decides whether it needs to be inside a transaction.
         sql, params = self.render_select(b)
         rows = await self._db.execute(sql, params)
         return self._map_select(b, rows)
@@ -611,19 +610,12 @@ class Executor:
         Avoids materialising the full result set in memory — useful for
         analytics-shaped queries that return many rows.  The underlying
         db adapter must implement `stream(sql, params) -> AsyncIterator[tuple]`;
-        psycopg's portal-based cursor.stream() is the canonical
-        implementation.  PG requires a transaction (or autocommit off)
-        for portal cursors, so wrap the streaming code in
-        `async with cygnet.transaction(db)` for typical use.
+        PsycopgDB.stream (psycopg's single-row mode, no transaction
+        required) is the reference implementation.
         """
-        # The executor doesn't check db._in_transaction here on purpose:
-        # the portal-vs-transaction requirement is a PG-side rule that
-        # the adapter is responsible for surfacing (psycopg raises a
-        # clear error if cursor.stream() is invoked in autocommit mode).
-        # Checking it here would entangle the executor with adapter-
-        # specific behaviour and would also reject legitimate use cases
-        # like an adapter that streams via a server-side cursor in
-        # autocommit.
+        # No db._in_transaction check here: whether streaming needs a
+        # transaction is the adapter's business, and psycopg's single-row
+        # mode does not.
         if not hasattr(self._db, "stream"):
             raise TypeError(
                 f"{type(self._db).__name__} does not implement stream(); "
@@ -635,8 +627,20 @@ class Executor:
         # has to materialise the whole result set.  Each yielded object
         # is a fresh dataclass instance (or tuple, per _row_mapper's mode).
         mapper = self._row_mapper(b)
-        async for row in self._db.stream(sql, params):
-            yield mapper(row)
+        rows = self._db.stream(sql, params)
+        try:
+            async for row in rows:
+                yield mapper(row)
+        finally:
+            # Closing this generator does not close the adapter's generator
+            # it iterates, so aclosing(builder.stream()) would otherwise
+            # leave the adapter's cleanup (cursor close, savepoint rollback)
+            # to the GC finalizer, which can run after the caller's next
+            # statement (#61).  Adapters may return a plain async iterator
+            # with nothing to close.
+            aclose = getattr(rows, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     # ── INSERT ────────────────────────────────────────────────────────────────
 
@@ -1290,7 +1294,7 @@ class Executor:
         # DEFAULT-aware column omission — see _extract_insert_fields and
         # _get_defaulted_columns for the full rationale.  Mirrors the
         # run_insert path: introspect the schema once (cached), omit
-        # None-valued fields whose column has a non-NULL DEFAULT, and
+        # None-valued fields whose column has a DEFAULT or is an identity, and
         # extend RETURNING to fetch the DB-generated values back onto
         # the in-memory object.
         defaulted = await self._get_defaulted_columns(meta)

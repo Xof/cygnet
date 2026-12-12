@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -253,3 +254,118 @@ class TestTransaction:
                     raise ValueError("inner boom")
         assert isinstance(exc.value.__cause__, ValueError)
         assert str(exc.value.__cause__) == "inner boom"
+
+
+class YieldingTransactionalDB(FakeTransactionalDB):
+    """execute() yields to the event loop, as every real driver does, which
+    opens the window between sending BEGIN and getting its reply."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._transaction_task: Any = None
+
+    async def execute(self, sql: str, params: list | None = None) -> list:
+        self.log.append(sql)
+        await asyncio.sleep(0)
+        return []
+
+
+class TestTransactionOwnershipAndReentry:
+    async def test_concurrent_outermost_entries_race_raises(self):
+        """#62: a second task entering while the first awaits BEGIN must hit
+        the cross-task guard, not also take the outermost path (whose
+        ROLLBACK would discard the first task's work)."""
+        db = YieldingTransactionalDB()
+        release = asyncio.Event()
+
+        async def first() -> None:
+            async with cygnet.transaction(db):
+                await release.wait()
+
+        async def second() -> None:
+            try:
+                async with cygnet.transaction(db):
+                    pass
+            finally:
+                release.set()
+
+        results = await asyncio.gather(first(), second(), return_exceptions=True)
+        assert results[0] is None
+        assert isinstance(results[1], RuntimeError)
+        assert "different asyncio task" in str(results[1])
+        assert db.log == ["BEGIN", "COMMIT"]
+        assert db._in_transaction is False
+        assert db._transaction_task is None
+
+    async def test_begin_failure_releases_the_claim(self):
+        """#62: ownership is claimed before BEGIN is awaited, so a failing
+        BEGIN must undo the claim and leave the instance enterable."""
+
+        class BeginFailsOnceDB(YieldingTransactionalDB):
+            async def execute(self, sql: str, params: list | None = None) -> list:
+                await super().execute(sql, params)
+                if sql == "BEGIN" and self.log.count("BEGIN") == 1:
+                    raise RuntimeError("begin failed")
+                return []
+
+        db = BeginFailsOnceDB()
+        tx = cygnet.transaction(db)
+        with pytest.raises(RuntimeError, match="begin failed"):
+            async with tx:
+                pass
+        assert db._in_transaction is False
+        assert db._transaction_task is None
+        async with tx:
+            pass
+        assert db.log == ["BEGIN", "BEGIN", "COMMIT"]
+
+    async def test_cancel_during_begin_releases_the_claim(self):
+        db = YieldingTransactionalDB()
+
+        async def enter() -> None:
+            async with cygnet.transaction(db):
+                pass
+
+        task = asyncio.create_task(enter())
+        await asyncio.sleep(0)  # task is now awaiting inside BEGIN
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert db._in_transaction is False
+        assert db._transaction_task is None
+
+    async def test_reentering_an_active_instance_raises(self):
+        """#62: nested re-entry of one instance used to RELEASE its savepoint
+        twice and skip COMMIT, wedging the connection.  It must raise before
+        any SQL and leave the outer transaction to commit normally."""
+        db = FakeTransactionalDB()
+        tx = cygnet.transaction(db)
+        async with tx:
+            with pytest.raises(RuntimeError, match="already active"):
+                async with tx:
+                    pass
+        assert db.log == ["BEGIN", "COMMIT"]
+        assert db._in_transaction is False
+        # Exit cleared the active mark, so sequential reuse still works.
+        async with tx:
+            pass
+        assert db.log[-2:] == ["BEGIN", "COMMIT"]
+
+    async def test_reentry_check_survives_a_failing_exit(self):
+        """A COMMIT that raises still clears the active mark."""
+
+        class CommitFailsDB(FakeTransactionalDB):
+            async def execute(self, sql: str, params: list | None = None) -> list:
+                self.log.append(sql)
+                if sql == "COMMIT" and self.log.count("COMMIT") == 1:
+                    raise RuntimeError("commit failed")
+                return []
+
+        db = CommitFailsDB()
+        tx = cygnet.transaction(db)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            async with tx:
+                pass
+        async with tx:
+            pass
+        assert db.log == ["BEGIN", "COMMIT", "BEGIN", "COMMIT"]
