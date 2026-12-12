@@ -29,3 +29,9 @@ Item 4 is out of date. Since 2026-05-22 the upsert branch of `save()` emits
 those columns. Columns that were sent are still not re-read, so trigger or
 generated-column changes still leave the object stale. The semantics are
 recorded in ADR 0037.
+
+## Addendum (2026-12-12), set operations
+
+Item 3 is partly stale. Each right-hand operand of a set operation is now rendered in parentheses, so its own ORDER BY, LIMIT, OFFSET and locking clause bind to that operand. What is still not expressible is per-branch ordering of the left operand: the left builder's trailing ORDER BY / LIMIT / OFFSET always apply to the compound result, and a left-branch limit needs a subquery or CTE.
+
+Two related rules changed in #60. Chained set operations now evaluate strictly left to right: when an INTERSECT follows a not-yet-grouped UNION or EXCEPT, the accumulated left side is parenthesised (the WITH prefix stays outside the parentheses), because PostgreSQL binds INTERSECT tighter. Any other grouping needs an explicit nested builder. A compound-level ORDER BY accepts only output columns: a column proxy renders as its bare quoted column name, `lit()` passes through (a column name or ordinal), and any other expression raises `ValueError` since PostgreSQL rejects it.

@@ -60,3 +60,7 @@ The INSERT paths disagreed about columns the caller did not supply (#58,
   and builds placeholders per row because DEFAULT cells take no parameter.
 - Adapters without `column_defaults` get the schema DEFAULT for unnamed
   kwargs fields instead of NULL; object-based paths still send NULL for them.
+
+## Addendum (2026-12-12), scope of the title
+
+The title overclaims. The "never binds NULL" guarantee holds only where the adapter exposes the optional `column_defaults` method (`PsycopgDB` does). Without it (`FakeDB`, a custom adapter that did not opt in) every object-based insert path (`VALUES(obj)`, `create()`, `save()`, `BULK_VALUES`) still emits every field and binds NULL for a `None`, as before; only the `DBKey` omission, the all-columns-omitted `DEFAULT VALUES` form, `VALUES(**kwargs)` naming only the given fields, and the empty-INSERT error are adapter-independent. An explicit `None` in a column with no DEFAULT, or a column that PostgreSQL reports no default for (for example `DEFAULT NULL`), is also still sent as NULL, which is the intended meaning.

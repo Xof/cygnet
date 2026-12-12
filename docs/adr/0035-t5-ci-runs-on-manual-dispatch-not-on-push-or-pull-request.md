@@ -27,3 +27,9 @@ Work lands as stacks of small PRs merged one after another. With `push` and `pul
 - No check gates a merge automatically and PRs show no status checks. A red run is found after landing and fixed forward; keeping the dispatched run green remains part of finishing a block of work.
 - Integration tests (which need PostgreSQL) run only on a dispatch or locally via `just test-all`; `just check` does not run them.
 - Benchmark artifacts and coverage uploads exist only for dispatched runs. The delta table appears only for runs on a ref other than main, and a baseline can be missing or old if main has not been dispatched recently; the comparison step then reports that no baseline is available.
+
+## Addendum (2026-12-12), dependency groups and baseline lookup
+
+Two tooling changes landed with the grind (#74). The `dev` and `bench` dependency sets moved from `[project.optional-dependencies]` extras to PEP 735 `[dependency-groups]`, so they no longer appear in the published wheel metadata or as `Provides-Extra` on PyPI; only `psycopg` and `asyncpg` remain extras. CI and the justfile install them with `uv sync --locked --group dev` (plus `--group bench` for the benchmark job), and the pip equivalent is `pip install --group bench -e .` (pip 25.1 or later).
+
+The benchmark baseline is now found by querying the Actions artifacts API for the newest unexpired `bench-results` artifact whose workflow run was on the main branch, instead of taking the newest successful main run. That run is, after each Monday, the audit-only weekly schedule run, which succeeds without producing a bench artifact and would have shadowed the real baseline. The bench job uploads with `if: always()`, so a baseline can also come from a non-success run. The benchmark job stays advisory (ADR 0030).
