@@ -13,3 +13,13 @@ summary: Bulk INSERT hoists row-invariant column derivation out of the per-row l
 **Why this shape and not a faster one.** A looser variant that validated only the omitted-column set and blind-appended the rest measured ~2.1× — but it silently dropped the per-row AppKey-None check (emitting `NULL` instead of raising per S2), a correctness regression. The shipped version keeps the full field-order pass so an `AppKey`-None still short-circuits (raising) *before* any cross-row column-shape mismatch is reported — byte-identical to the per-row `_extract_insert_fields` call it replaces. Verified by an exhaustive old-vs-new differential (198 DBKey/AppKey scenarios), the `tests/test_bulk_insert_shape.py` characterization net, the full unit suite, and adversarial review.
 
 **`_extract_insert_fields` is unchanged** — it is shared with the single-row INSERT path, so only the bulk per-row loop was touched. The first row still goes through it, leaving first-row error semantics intact.
+
+## Addendum (2026-12-12)
+
+The first row no longer goes through `_extract_insert_fields`. The inline loop
+now covers every row (row 0's column list is the reference shape), because a
+`None` cell in a DEFAULT-bearing column renders the `DEFAULT` keyword and the
+first row needs that too (ADR 0038). The plan gained an `is_defaulted` flag,
+and placeholders are built per row since DEFAULT cells take no parameter.
+The AppKey-None check still runs in field order before the shape comparison,
+with the same message as before.

@@ -87,8 +87,8 @@ class TestBulkInsertShape:
             )
 
     async def test_single_object_bulk(self):
-        """A one-element BULK_VALUES exercises only the row-0 path (objs[1:]
-        empty) — the hoist's per-row loop must be a no-op here."""
+        """A one-element BULK_VALUES: row 0 alone fixes the column shape
+        and there is no other row to compare against."""
         db = FakeDB(rows=[(1,)])
         await (
             cygnet.INSERT(db)
@@ -135,3 +135,24 @@ class TestBulkInsertShape:
             .BULK_VALUES([Widget("a", "Anvil", 3), Widget("b", "Bolt", 7)])
         )
         assert db.last_params == ["a", "Anvil", 3, "b", "Bolt", 7]
+
+
+class TestBulkValuesInput:
+    def test_empty_generator_raises_value_error(self):
+        """#63.4: an empty generator is truthy, so the emptiness check must
+        run on the materialised list, not on the iterable."""
+        b = cygnet.INSERT(FakeDB()).INTO(AccountTable)
+        with pytest.raises(ValueError, match="at least one object"):
+            b.BULK_VALUES(x for x in [])
+
+    def test_generator_is_materialised(self):
+        sql, params = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .BULK_VALUES(Account(None, n, "e") for n in ("a", "b"))
+            .sql()
+        )
+        assert sql == (
+            "INSERT INTO accounts (name, email) VALUES ($1, $2), ($3, $4) RETURNING id"
+        )
+        assert params == ["a", "e", "b", "e"]

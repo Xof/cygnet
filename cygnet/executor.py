@@ -61,6 +61,23 @@ from .proxy import ColumnProxy, TableProxy
 # "duplicate import per call site" overhead.
 
 
+def _check_conflict_column(col: ColumnProxy[Any], meta: Any, where: str) -> None:
+    """Reject an ON CONFLICT column that does not belong to the INTO table.
+
+    Only the bare column name is emitted, so a proxy from another table
+    would silently name a same-named column of the target, or none (#63.3).
+    Identity is by TableMeta: aliased views share their model's meta, and
+    they are harmless here for the same bare-name reason.
+    """
+    owner = getattr(col._table, "_meta", None)
+    if owner is not meta:
+        owner_name = getattr(owner, "table_name", type(col._table).__name__)
+        raise ValueError(
+            f"{where} column {col._field.column_name!r} belongs to "
+            f"{owner_name!r}, not to the INSERT target {meta.table_name!r}"
+        )
+
+
 class Executor:
     # Process-wide cache of "which columns on table T carry a non-NULL DEFAULT
     # clause?".  Outer mapping is a WeakKeyDictionary keyed by the db
@@ -645,16 +662,37 @@ class Executor:
         # ON_CONFLICT is currently scoped to the single-row VALUES path.
         # BULK_VALUES + ON_CONFLICT and INSERT…SELECT + ON_CONFLICT
         # would need extra row-counting / PK-population care to handle
-        # skipped rows; raise upfront rather than emit broken SQL.
-        if (
-            b._on_conflict is not None
-            and b._on_conflict.action is not None
-            and (b._select_source is not None or b._bulk_objs is not None)
+        # skipped rows; raise upfront rather than emit broken SQL.  Gated
+        # on any spec, not just one with an action, so a target-only spec
+        # can't slip past it (#63.2).
+        if b._on_conflict is not None and (
+            b._select_source is not None or b._bulk_objs is not None
         ):
             raise ValueError(
                 "ON_CONFLICT is not yet supported with BULK_VALUES or "
                 "INSERT…SELECT; use single-row VALUES(obj) for now"
             )
+        # A conflict target with no action used to be dropped from the SQL,
+        # turning an intended upsert into a plain INSERT that then fails on
+        # the duplicate (#63.2).  Raise rather than pick an action for the
+        # caller: the action is an explicit, terminal choice (S35).
+        if b._on_conflict is not None and b._on_conflict.action is None:
+            raise ValueError(
+                "ON_CONFLICT(...) / ON_CONFLICT_CONSTRAINT(...) requires an "
+                "action: chain .DO_NOTHING(), .DO_UPDATE(...) or "
+                ".DO_UPDATE_FROM_EXCLUDED(...)"
+            )
+        # No value source at all is a mistake, not a request for DEFAULT
+        # VALUES (#58); an explicit VALUES() with no arguments is the
+        # spelling for that.  _obj is checked too because run_save builds
+        # its INSERT by setting _obj directly.
+        if (
+            b._select_source is None
+            and b._bulk_objs is None
+            and b._obj is None
+            and not b._values_set
+        ):
+            raise ValueError("INSERT requires VALUES / BULK_VALUES / SELECT after INTO")
         # INSERT … SELECT: target columns followed by an inner SELECT in
         # place of VALUES.  Routed first so the SELECT path doesn't fall
         # into _extract_insert_fields' kwargs validation.  The SELECT
@@ -666,15 +704,14 @@ class Executor:
             return sel_sql, sel_params, []
         # Bulk path: many objects -> a single VALUES (…), (…), … clause.
         # Routed before the single-row path so type checks and validation
-        # don't double-fire.  Bulk DEFAULT-omission is not yet supported:
-        # PG requires every row in a bulk VALUES to use the same column
-        # list, and per-row DEFAULT-vs-explicit-NULL decisions would
-        # break that invariant.  Bulk inserts therefore fall through to
-        # the historical path (every field emitted), which is at most
-        # losing a bit of DEFAULT-firing efficiency, not correctness.
+        # don't double-fire.  PG requires one column list for every row, so
+        # bulk cannot omit a column per row the way single-row INSERT does;
+        # it writes the DEFAULT keyword into each None cell of a
+        # DEFAULT-bearing column instead (#64.1).  `omitted` here lists the
+        # fields that had at least one DEFAULT cell; run_insert patches only
+        # those cells.
         if b._bulk_objs is not None:
-            bulk_sql, bulk_params = self._render_bulk_insert(b, meta)
-            return bulk_sql, bulk_params, []
+            return self._render_bulk_insert(b, meta, defaulted_columns)
 
         params: list[Any] = []
         obj, kwargs = b._obj, b._kwargs
@@ -706,7 +743,14 @@ class Executor:
         # INSERT never shares params with other clauses, so starting at $1
         # is always correct here.
         val_sql = ", ".join(f"${i + 1}" for i in range(len(columns)))
-        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES ({val_sql})"
+        if columns:
+            sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES ({val_sql})"
+        else:
+            # Every field was omitted (DBKey-None PK, DEFAULT-omitted or
+            # unnamed fields): "() VALUES ()" is a syntax error, and DEFAULT
+            # VALUES is PG's spelling for the same row (#58).  ON CONFLICT
+            # and RETURNING are both legal after it.
+            sql = f"INSERT INTO {meta.sql_table} DEFAULT VALUES"
 
         # ON CONFLICT clause emits between VALUES and RETURNING.  The
         # action's own params (DO UPDATE SET kwarg values) are appended
@@ -752,6 +796,7 @@ class Executor:
             target_cols: list[str] = []
             for c in spec.target:
                 if isinstance(c, ColumnProxy):
+                    _check_conflict_column(c, meta, "ON_CONFLICT target")
                     target_cols.append(quote_ident(c._field.column_name))
                 else:
                     raise TypeError(
@@ -775,11 +820,12 @@ class Executor:
                             f"DO_UPDATE_FROM_EXCLUDED target must be "
                             f"ColumnProxy, got {type(c).__name__}"
                         )
+                    _check_conflict_column(c, meta, "DO_UPDATE_FROM_EXCLUDED")
                     name = quote_ident(c._field.column_name)
                     set_parts.append(f"{name} = EXCLUDED.{name}")
                 parts.append(f"DO UPDATE SET {', '.join(set_parts)}")
             else:
-                # DO_UPDATE(**kwargs): SET col = $N, with field-name
+                # DO_UPDATE(**kwargs): SET col = <value>, with field-name
                 # validation against the target table.
                 fields = spec.set_kwargs or {}
                 known = {f.attr_name for f in meta.fields}
@@ -791,12 +837,20 @@ class Executor:
                 set_parts = []
                 # Iterate meta.fields for stable ordering (same convention
                 # as render_update).
+                # A renderable value (T.hits + 1, fn(...), a column) renders
+                # in place, exactly as render_update's SET does (ADR 0025);
+                # binding it as a parameter hands the driver an expression
+                # object it cannot adapt (#63.1).  Rendering into the shared
+                # params list keeps $N numbering monotonic (ADR 0017).
                 for f in meta.fields:
                     if f.attr_name in fields:
-                        params.append(fields[f.attr_name])
-                        set_parts.append(
-                            f"{quote_ident(f.column_name)} = ${len(params)}"
-                        )
+                        value = fields[f.attr_name]
+                        if hasattr(value, "render_sql"):
+                            rhs = value.render_sql(params)
+                        else:
+                            params.append(value)
+                            rhs = f"${len(params)}"
+                        set_parts.append(f"{quote_ident(f.column_name)} = {rhs}")
                 parts.append(f"DO UPDATE SET {', '.join(set_parts)}")
         return " ".join(parts)
 
@@ -848,7 +902,9 @@ class Executor:
             sql += f" RETURNING {quote_ident(meta.pk.column_name)}"
         return sql, params
 
-    def _render_bulk_insert(self, b: Any, meta: Any) -> tuple[str, list[Any]]:
+    def _render_bulk_insert(
+        self, b: Any, meta: Any, defaulted_columns: frozenset[str] = frozenset()
+    ) -> tuple[str, list[Any], list[Any]]:
         """Render a multi-row VALUES (…), (…), … INSERT.
 
         Column shape is determined by the first object: whichever fields
@@ -856,9 +912,15 @@ class Executor:
         subsequent row must populate the same set.  Per-row params are
         appended in column order; placeholder numbering is monotonic
         across all rows so $N indices stay aligned with the params list.
+
+        A None cell in a column listed in ``defaulted_columns`` renders the
+        ``DEFAULT`` keyword and binds no param (#64.1): the column list must
+        be shared by every row, so the single-row "omit the column" rule is
+        applied per cell instead.  Returns ``(sql, params, omitted)`` where
+        ``omitted`` lists, in field order, the fields that had at least one
+        DEFAULT cell; they are added to RETURNING for run_insert to patch.
         """
         objs = b._bulk_objs
-        first = objs[0]
         # Type-check up front rather than at each setattr call.
         for o in objs:
             if not isinstance(o, meta.cls):
@@ -866,42 +928,40 @@ class Executor:
                     f"BULK_VALUES expected {meta.cls.__name__}, got {type(o).__name__}"
                 )
 
-        # Determine columns from the first object: same rules as single-row
-        # INSERT — DBKey=None excluded, AppKey=None raises.  No
-        # defaulted_columns passed here: bulk INSERT requires every row
-        # to use the same column list, so per-row DEFAULT-omit would
-        # break that invariant.  (See _render_insert's bulk branch.)
-        first_kwargs = {f.attr_name: getattr(first, f.attr_name) for f in meta.fields}
-        params: list[Any] = []
-        columns, _ = self._extract_insert_fields(meta, first_kwargs, params)
-
-        # Subsequent rows: the emitted column shape is fixed by the first row
-        # (a bulk INSERT requires every row to share it), so we don't re-run
+        # The emitted column shape is fixed by the first row (a bulk INSERT
+        # requires every row to share it), so we don't run
         # _extract_insert_fields per row.  That call rebuilt a throwaway kwargs
         # dict plus the known/unknown attr sets on EVERY row and was the
         # dominant cost of bulk rendering (~855 ns/row → ~500 ns/row once
-        # hoisted; profiled 2026-06-27).  Instead we replay its field-order
-        # classification inline over each object's attributes directly,
-        # accumulating params and re-deriving this row's column list only to
-        # confirm it matches the first.  Field order is preserved so an
-        # AppKey-None still short-circuits (raising) before any shape mismatch
-        # is reported — byte-identical to the per-row _extract call it
-        # replaces.  `plan` caches the per-field facts so the hot loop avoids
-        # repeated FieldMeta attribute lookups.
+        # hoisted; profiled 2026-06-27, ADR 0026).  Instead we replay its
+        # field-order classification inline over each object's attributes,
+        # including the first (whose row_cols becomes the reference shape),
+        # because the first row needs per-cell DEFAULT tokens too.  Field order
+        # is preserved so an AppKey-None still short-circuits (raising) before
+        # any shape mismatch is reported, with the same message
+        # _extract_insert_fields uses.  `plan` caches the per-field facts so
+        # the hot loop avoids repeated FieldMeta attribute lookups.
         plan = [
             (
                 fld.attr_name,
                 fld.column_name,
                 fld.primary_key == DBKey,
                 fld.primary_key is not None,
+                fld.primary_key is None and fld.column_name in defaulted_columns,
             )
             for fld in meta.fields
         ]
+        params: list[Any] = []
         pappend = params.append
-        for o in objs[1:]:
+        columns: list[str] | None = None
+        row_tuples: list[str] = []
+        default_attrs: set[str] = set()
+        for o in objs:
             row_cols: list[str] = []
+            tokens: list[str] = []
             rappend = row_cols.append
-            for attr_name, column_name, is_dbkey, is_pk in plan:
+            tappend = tokens.append
+            for attr_name, column_name, is_dbkey, is_pk, is_defaulted in plan:
                 val = getattr(o, attr_name)
                 if val is None:
                     # DBKey=None → omit (the DB generates it).  Any other PK
@@ -914,41 +974,56 @@ class Executor:
                             f"{meta.cls.__name__}.{attr_name} is AppKey but "
                             "value is None — the application must supply this key"
                         )
+                    if is_defaulted:
+                        rappend(column_name)
+                        tappend("DEFAULT")
+                        default_attrs.add(attr_name)
+                        continue
                 rappend(column_name)
                 pappend(val)
-            if row_cols != columns:
+                tappend(f"${len(params)}")
+            if columns is None:
+                columns = row_cols
+            elif row_cols != columns:
                 raise ValueError(
                     "BULK_VALUES requires consistent column shape across rows; "
                     f"first row had {columns}, this row has {row_cols}"
                 )
+            row_tuples.append("(" + ", ".join(tokens) + ")")
+        assert columns is not None  # BULK_VALUES rejects an empty list
 
-        # Render N row-tuples with $1..$M, $M+1..$2M, …  len(params) is the
-        # total count after all rows have been appended; columns-per-row is
-        # len(columns); rows is len(objs).
-        per_row = len(columns)
-        row_tuples = []
-        for i in range(len(objs)):
-            start = i * per_row
-            row_tuples.append(
-                "(" + ", ".join(f"${start + j + 1}" for j in range(per_row)) + ")"
-            )
-        col_sql = ", ".join(quote_ident(c) for c in columns)
-        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES {', '.join(row_tuples)}"
+        if columns:
+            col_sql = ", ".join(quote_ident(c) for c in columns)
+            values_sql = ", ".join(row_tuples)
+        else:
+            # Only a DBKey-None PK was left to omit (models always have a PK,
+            # and other fields are emitted or DEFAULT-tokened), so "() VALUES
+            # (), ()" would be a syntax error.  DEFAULT VALUES is single-row
+            # only; naming the PK with a DEFAULT per row keeps one RETURNING
+            # row per object for the PK patch-back (#58).
+            col_sql = quote_ident(meta.pk.column_name)
+            values_sql = ", ".join("(DEFAULT)" for _ in objs)
+        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES {values_sql}"
+
+        omitted = [f for f in meta.fields if f.attr_name in default_attrs]
+        returning_cols: list[str] = []
         if meta.pk and meta.pk.primary_key == DBKey:
-            sql += f" RETURNING {quote_ident(meta.pk.column_name)}"
-        return sql, params
+            returning_cols.append(quote_ident(meta.pk.column_name))
+        returning_cols.extend(quote_ident(f.column_name) for f in omitted)
+        if returning_cols:
+            sql += f" RETURNING {', '.join(returning_cols)}"
+        return sql, params, omitted
 
     async def run_insert(self, b: Any) -> Any:
-        # Fetch DEFAULT-aware column metadata before rendering.  Only
-        # applies to the single-row VALUES(obj) path: BULK_VALUES and
-        # INSERT…SELECT bypass the DEFAULT-omit logic (see
-        # _render_insert's bulk / select branches for why), so we can
-        # skip the introspection round-trip entirely for those.
+        # Fetch DEFAULT-aware column metadata before rendering.  Applies to
+        # single-row VALUES (column omission) and BULK_VALUES (per-cell
+        # DEFAULT, #64.1); INSERT…SELECT has no in-memory values to omit,
+        # so it skips the introspection round-trip.
         # b._table can be None here (the missing-INTO mistake); defer the
         # _meta dereference until after _render_insert has the chance to
         # raise its more-informative ValueError.
         defaulted: frozenset[str] = frozenset()
-        if b._table is not None and b._select_source is None and b._bulk_objs is None:
+        if b._table is not None and b._select_source is None:
             defaulted = await self._get_defaulted_columns(b._table._meta)
 
         sql, params, omitted = self._render_insert(b, defaulted)
@@ -965,10 +1040,25 @@ class Executor:
             return None
 
         # Bulk path: returns N rows for DBKey models, populates each obj's
-        # PK in input order, returns the list of generated keys.  For
-        # AppKey models, no RETURNING — just execute.
+        # PK in input order, returns the list of generated keys.  RETURNING
+        # also carries every field that had a DEFAULT cell (`omitted`), for
+        # DBKey and AppKey models alike; AppKey with none has no RETURNING.
         if b._bulk_objs is not None:
-            if meta.pk and meta.pk.primary_key == DBKey:
+            is_dbkey = bool(meta.pk and meta.pk.primary_key == DBKey)
+            if is_dbkey or omitted:
+                # Which cells rendered DEFAULT must be captured before the
+                # await: a cell is DEFAULT iff its value was None (the render
+                # rule for a defaulted field), and patching an object that
+                # appears twice would otherwise hide the second row's cells.
+                # Explicit cells are not patched, matching single-row INSERT.
+                default_cells = (
+                    [
+                        [getattr(o, f.attr_name) is None for f in omitted]
+                        for o in b._bulk_objs
+                    ]
+                    if omitted
+                    else [[]] * len(b._bulk_objs)
+                )
                 rows = await self._db.execute(sql, params)
                 if len(rows) != len(b._bulk_objs):
                     raise RuntimeError(
@@ -983,9 +1073,16 @@ class Executor:
                 # not a reorder.  OQ9 resolved to LEAVE (document the assumption,
                 # don't redesign); explicit row-correlation would be the fix if
                 # PG's behaviour ever changed.
-                for o, row in zip(b._bulk_objs, rows, strict=True):
-                    setattr(o, meta.pk.attr_name, row[0])
-                return [row[0] for row in rows]
+                pos = 1 if is_dbkey else 0
+                for o, row, cells in zip(
+                    b._bulk_objs, rows, default_cells, strict=True
+                ):
+                    if is_dbkey:
+                        setattr(o, meta.pk.attr_name, row[0])
+                    for i, f in enumerate(omitted):
+                        if cells[i]:
+                            setattr(o, f.attr_name, row[pos + i])
+                return [row[0] for row in rows] if is_dbkey else None
             await self._db.execute(sql, params)
             return None
 
@@ -1115,11 +1212,17 @@ class Executor:
         # the placeholder indices generated by the caller valid: columns
         # and appended params grow in lockstep.
         for f in meta.fields:
+            # A field the caller never named is left out of the INSERT so the
+            # schema DEFAULT (or NULL) applies, rather than binding an
+            # explicit NULL that suppresses the DEFAULT (#64.2).  Only the
+            # VALUES(**kwargs) path can reach this: every other caller builds
+            # kwargs from all of meta.fields.  An unnamed AppKey still falls
+            # through to the raise below (ADR 0013), as does an explicit None.
+            if f.attr_name not in kwargs and f.primary_key is None:
+                continue
             val = kwargs.get(f.attr_name)
-            # DBKey with None → omit from INSERT; the DB generates the value.
-            # Note: kwargs.get returns None both for "key present with None"
-            # and "key missing entirely"; both cases are treated identically
-            # here, which is intentional for the DBKey path.
+            # DBKey with None (or unnamed) → omit from INSERT; the DB
+            # generates the value.
             if f.primary_key == DBKey and val is None:
                 continue
             # AppKey with None → application error; can't proceed.
@@ -1180,7 +1283,12 @@ class Executor:
 
         col_sql = ", ".join(quote_ident(c) for c in columns)
         val_sql = ", ".join(f"${i + 1}" for i in range(len(columns)))
-        sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES ({val_sql})"
+        if columns:
+            sql = f"INSERT INTO {meta.sql_table} ({col_sql}) VALUES ({val_sql})"
+        else:
+            # Same empty-list rule as _render_insert (#58): every field was
+            # omitted, and "() VALUES ()" is a syntax error.
+            sql = f"INSERT INTO {meta.sql_table} DEFAULT VALUES"
 
         # RETURNING shape mirrors run_insert: pk (when DBKey), then
         # omitted-default fields in declaration order.  AppKey + omitted
@@ -1396,7 +1504,9 @@ class Executor:
             field is patched with the populated value.
           - Existing row (conflict): the DEFAULTed column is not touched
             by the UPDATE (preserving the existing value), and RETURNING
-            still refreshes the obj to match the DB row.
+            still refreshes the obj to match the DB row.  So save() cannot
+            write NULL to a DEFAULTed column; use UPDATE for that (ADR 0037).
+            Columns that were sent are not re-read.
         RETURNING is omitted entirely when nothing is DEFAULT-omitted —
         the SQL shape then matches the historical contract (no
         execute_one, no obj mutation), so adapters that don't implement

@@ -21,3 +21,11 @@ These are not bugs; they're choices to revisit later or never:
 5. **`cygnet.op()` 1-arg factory-factory.** `op("ILIKE")` returns a callable that constructs Predicates. Used rarely in tests. Could be deprecated in favour of users writing a trivial lambda. Defer.
 
 6. **Pre-1.0 API stability.** Cygnet is 0.1.0. Public verbs and behaviours are stable in spirit, but the alpha label is honest — breaking changes can land if a better shape emerges. The 87→1 commit squash is a one-time act; future history is preserved.
+
+## Addendum (2026-12-12)
+
+Item 4 is out of date. Since 2026-05-22 the upsert branch of `save()` emits
+`RETURNING` when it omits any DEFAULT-bearing `None` column, and refreshes
+those columns. Columns that were sent are still not re-read, so trigger or
+generated-column changes still leave the object stale. The semantics are
+recorded in ADR 0037.
