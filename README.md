@@ -281,6 +281,8 @@ await (
 
 `UPDATE` requires an explicit `.WHERE()` clause — a mass-mutation
 safety rail.  Pass `cygnet.all` to opt in: `.WHERE(cygnet.all)`.
+Because `all` is in `cygnet.__all__`, `from cygnet import *` shadows
+Python's builtin `all` with this sentinel; prefer `import cygnet`.
 
 ### DELETE
 
@@ -1169,7 +1171,7 @@ Output (paste into `myapp/models.py`, replacing the original
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from cygnet.proxy import ColumnProxy, TableProxy
+    from cygnet import ColumnProxy, TableProxy
 
     class _AccountTable(TableProxy[Account]):
         id: ColumnProxy[int]
@@ -1186,6 +1188,9 @@ Mypy now sees `AccountTable.name` as `ColumnProxy[str]`; runtime is
 unchanged. Regenerate after schema changes. The output doesn't import your
 models or column types — paste it into the module that already defines or
 imports them — and classes defined inside a function aren't supported.
+Aliased proxies (`UA = UT.AS("u2")`) are reproduced as
+`cygnet.Table(U).AS('u2')`. Proxies the module only imports are left out;
+generate the stubs for the module that defines them.
 
 ### PG type adapters
 

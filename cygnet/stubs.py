@@ -38,12 +38,24 @@
 # Residual: a model or column class defined inside a function has no
 # spelling that resolves from module scope.  Its __qualname__ contains
 # `<locals>`, so the emitted text does not parse.
+#
+# Residual: an imported proxy is the same object as the original, so
+# "defined here" is decided from the module's source text, not at
+# runtime.  A proxy is skipped when its name is bound by an `import`
+# statement at module top level (including inside top-level if/try
+# blocks) and not rebound by a later top-level plain assignment.  Names
+# bound by a star-import, `globals()`, `exec`, or any other statement
+# (for, with, walrus) count as defined here.  A module whose source
+# cannot be read keeps every proxy.
 
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib
+import inspect
 import sys
+from types import ModuleType
 from typing import Any
 
 from .proxy import TableProxy
@@ -71,10 +83,17 @@ def generate(module_path: str) -> str:
     # conversely they might define a class with DBKey but never
     # build a proxy for it.  The proxy variables are what mypy
     # actually sees, so they are what we emit stubs for.
+    #
+    # That is also why imports are filtered by name binding and not by
+    # `_meta.cls.__module__`: the model-module test would drop proxies
+    # built here for models imported from elsewhere.  Imported proxies
+    # are dropped because their stubs would name model classes that are
+    # not in scope in this module.
+    imported = _imported_names(module)
     proxies: list[tuple[str, Any]] = [
         (name, value)
         for name, value in vars(module).items()
-        if isinstance(value, TableProxy)
+        if isinstance(value, TableProxy) and name not in imported
     ]
     if not proxies:
         return f"# No cygnet.Table proxies found in {module_path}.\n"
@@ -88,7 +107,7 @@ def generate(module_path: str) -> str:
         "from typing import TYPE_CHECKING",
         "",
         "if TYPE_CHECKING:",
-        "    from cygnet.proxy import ColumnProxy, TableProxy",
+        "    from cygnet import ColumnProxy, TableProxy",
         "",
     ]
 
@@ -132,10 +151,64 @@ def generate(module_path: str) -> str:
     lines.append("    import cygnet")
     for name, proxy in proxies:
         cls = proxy._meta.cls
-        lines.append(f"    {name} = cygnet.Table({cls.__qualname__})")
+        # An aliased proxy is a distinct object from the cached singleton;
+        # dropping .AS() would make a pasted self-join reference one table
+        # twice.  Rebuilding from the model, not the base variable, keeps
+        # each line independent of which other proxies were emitted.
+        ctor = f"cygnet.Table({cls.__qualname__})"
+        if proxy._alias:
+            ctor += f".AS({proxy._alias!r})"
+        lines.append(f"    {name} = {ctor}")
     lines.append("")
 
     return "\n".join(lines)
+
+
+def _imported_names(module: ModuleType) -> set[str]:
+    """Names bound by top-level import statements in `module`'s source.
+
+    Statements are scanned in order so that a later top-level plain
+    assignment to an imported name un-marks it; see the module-header
+    residual for what this approximation does not see.
+    """
+    try:
+        source = inspect.getsource(module)
+    except (OSError, TypeError):
+        # Built-in or in-memory module: no source, so no way to tell an
+        # import from a definition.  Keep the pre-filter behaviour.
+        return set()
+    names: set[str] = set()
+
+    def scan(body: list[ast.stmt]) -> None:
+        for node in body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    # `import a.b` binds `a`; `import a.b as c` binds `c`.
+                    names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.Assign) or (
+                isinstance(node, ast.AnnAssign) and node.value is not None
+            ):
+                # A bare annotation (`X: T`) binds nothing, hence the guard.
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        names.discard(target.id)
+            elif isinstance(node, ast.If):
+                scan(node.body)
+                scan(node.orelse)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                scan(node.body)
+                for handler in node.handlers:
+                    scan(handler.body)
+                scan(node.orelse)
+                scan(node.finalbody)
+
+    scan(ast.parse(source).body)
+    return names
 
 
 def _format_type(t: Any) -> str:

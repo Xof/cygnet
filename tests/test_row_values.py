@@ -275,6 +275,39 @@ class TestExports:
         assert "row" in cygnet.__all__
         assert "in_" in cygnet.__all__
 
+    def test_annotation_types_are_public(self):
+        """Issue #71: types users annotate with or receive from the public
+        verbs are exported, so `cygnet.X` is the supported spelling."""
+        for name in (
+            "TableProxy",
+            "ColumnProxy",
+            "SelectBuilder",
+            "InsertBuilder",
+            "UpdateBuilder",
+            "DeleteBuilder",
+            "Literal",
+            "DBAdapter",
+        ):
+            assert name in cygnet.__all__, name
+            assert hasattr(cygnet, name), name
+
+    def test_every_all_name_resolves(self):
+        for name in cygnet.__all__:
+            assert hasattr(cygnet, name), name
+
+    def test_incidental_reexports_are_gone(self):
+        """Executor and the array `any` helper are internal; they are no
+        longer reachable as public attributes of the package."""
+        assert not hasattr(cygnet, "Executor")
+        assert not hasattr(cygnet, "array_any")
+
+    def test_star_import_shadows_builtin_all(self):
+        """Documented: `from cygnet import *` binds `all` to the sentinel."""
+        ns: dict[str, object] = {}
+        exec("from cygnet import *", ns)
+        assert ns["all"] is cygnet.all
+        assert "Executor" not in ns
+
 
 class TestRowCoercionValidation:
     """The right operand of a row comparison: what is accepted, what is not.

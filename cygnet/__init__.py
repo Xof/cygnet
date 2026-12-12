@@ -3,9 +3,17 @@ CYGNET — The Littlest ORM.
 
 Bring your own objects. Write real SQL.
 
-This module is the public API surface.  All user-facing functions are defined
-here (or re-exported from submodules).  Internal modules (meta, proxy,
-executor, etc.) are not part of the public API.
+This module is the public API surface: the names in `__all__` are public,
+and everything else reachable from here is not.  User-facing functions are
+defined here or re-exported from submodules.  The submodules themselves
+(meta, proxy, executor, etc.) are internal; the few types they define that
+users annotate with or receive from public calls (TableProxy, ColumnProxy,
+the four builders, Literal, DBAdapter) are re-exported in `__all__` so that
+`cygnet.X` is the supported spelling.
+
+`from cygnet import *` binds `all` to the unrestricted-UPDATE/DELETE
+sentinel, shadowing the builtin `all` in the importing module.  Prefer
+`import cygnet` and `cygnet.all`.
 
 Query verbs are UPPER_CASE (SELECT, INSERT, UPDATE, DELETE, TRUNCATE) to
 mirror SQL and read naturally in Python: `await cygnet.SELECT(db).FROM(T)`.
@@ -26,7 +34,9 @@ Naming convention recap for callers reading the export list:
     (SELECT, INSERT, UPDATE, DELETE, TRUNCATE)
   - PascalCase  → factories returning a proxy / decorator / class
     (Table, Column, DBKey, AppKey, ForeignKey, table, CTE, Lateral,
-     RecursiveCTE)
+     RecursiveCTE), plus the re-exported types (TableProxy, ColumnProxy,
+     SelectBuilder, InsertBuilder, UpdateBuilder, DeleteBuilder, Literal,
+     DBAdapter)
   - lower_case  → helpers, sentinels, and convenience functions
     (get, save, create, follow, follow_many, transaction, lit, op, ops,
      is_null, is_not_null, exists, not_exists, fn, row, in_, cte, lateral,
@@ -46,10 +56,13 @@ from typing import Any, cast
 # `cygnet.all` shadows Python's builtin `all` *inside this module only*;
 # callers do `cygnet.all` which is unambiguous at the call site.
 from .annotations import AppKey, Column, DBKey, ForeignKey, table
-from .arrays import any as array_any
+
+# Executor and arrays.any are used internally only; the underscore names
+# keep them off the package's attribute surface.
+from .arrays import any as _array_any
 from .builders import DeleteBuilder, InsertBuilder, SelectBuilder, UpdateBuilder
 from .cte import CTE, Lateral, RecursiveCTE, cte, lateral, recursive_cte
-from .executor import Executor
+from .executor import Executor as _Executor
 from .expression import (
     DBAdapter,
     exists,
@@ -76,6 +89,14 @@ __all__ = [
     "DBAdapter",
     # Table factory
     "Table",
+    # Types for annotations (returned by Table, the verbs and lit)
+    "TableProxy",
+    "ColumnProxy",
+    "SelectBuilder",
+    "InsertBuilder",
+    "UpdateBuilder",
+    "DeleteBuilder",
+    "Literal",
     # Query verbs
     "SELECT",
     "INSERT",
@@ -214,7 +235,7 @@ def flush_column_defaults(db: DBAdapter | None = None) -> None:
     sharded / per-tenant migration patterns.  Either form is a no-op
     when the adapter has no cached entries.
     """
-    Executor.flush_column_defaults(db)
+    _Executor.flush_column_defaults(db)
 
 
 # ── Convenience functions ────────────────────────────────────────────────────
@@ -358,7 +379,7 @@ async def follow_many(db: DBAdapter, objs: Sequence[Any], fk_column: Any) -> lis
     assert target_pk is not None
     pk_col = getattr(target_proxy, target_pk.attr_name)
     targets = await (
-        SELECT(db).FROM(target_proxy).WHERE(pk_col == array_any(list(fk_values)))
+        SELECT(db).FROM(target_proxy).WHERE(pk_col == _array_any(list(fk_values)))
     )
     by_pk = {getattr(t, target_pk.attr_name): t for t in targets}
     return [by_pk.get(getattr(obj, fk_attr)) for obj in objs]
@@ -370,7 +391,7 @@ async def create(db: DBAdapter, obj: Any) -> Any:
 
     Returns the object with PK populated (for DBKey).
     """
-    return await Executor(db).run_create(obj)
+    return await _Executor(db).run_create(obj)
 
 
 async def save(db: DBAdapter, obj: Any) -> None:
@@ -388,7 +409,7 @@ async def save(db: DBAdapter, obj: Any) -> None:
     semantics (ON CONFLICT DO UPDATE) are the default whenever a PK is
     present — save() is idempotent in that sense, unlike create().
     """
-    await Executor(db).run_save(obj)
+    await _Executor(db).run_save(obj)
 
 
 # State machine summary for transaction:
