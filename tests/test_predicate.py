@@ -203,3 +203,25 @@ class TestNullComparison:
         sql = Predicate(None, "=", 5).render_sql(params)
         assert sql == "$1 = $2"
         assert params == [None, 5]
+
+
+def test_nested_operands_keep_the_expression_tree():
+    import cygnet
+
+    a, b, c = AccountTable.id, LogTable.id, LogTable.account_id
+    params = []
+    assert ((a + 1) * 2).render_sql(params) == "(accounts.id + $1) * $2"
+    assert params == [1, 2]
+    sql = (a - (b - c)).render_sql([])
+    assert sql == "accounts.id - (log_entries.id - log_entries.account_id)"
+    assert cygnet.is_null(a == 1).render_sql([]) == "(accounts.id = $1) IS NULL"
+    assert (
+        cygnet.is_null(~(a == 1)).render_sql([]) == "(NOT (accounts.id = $1)) IS NULL"
+    )
+    assert (
+        cygnet.ops(cygnet.is_null(a), "IS TRUE").render_sql([])
+        == "(accounts.id IS NULL) IS TRUE"
+    )
+    null_value, false_value = None, False
+    assert ((a == 1) == null_value).render_sql([]) == "(accounts.id = $1) IS NULL"
+    assert ((a == 1) == false_value).render_sql([]) == "(accounts.id = $1) = $2"

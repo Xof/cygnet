@@ -272,6 +272,14 @@ class TestWindowsRoundtrip:
         yield PsycopgDB(conn)
         await conn.execute("DROP TABLE IF EXISTS employees")
 
+    async def test_nested_arithmetic(self, setup_table):
+        db = setup_table
+        await cygnet.create(db, Employee(id=None, name="Alice", dept="eng", salary=3))
+        rows = await cygnet.SELECT(
+            db, EmployeeTable.id, (EmployeeTable.salary + 1) * 2
+        ).FROM(EmployeeTable)
+        assert rows == [(1, 8)]
+
     async def test_row_number_per_partition(self, setup_table):
         """ROW_NUMBER OVER (PARTITION BY dept ORDER BY salary DESC):
         each department's top earner is row 1, second is row 2, etc."""

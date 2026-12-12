@@ -70,7 +70,7 @@ class TestJsonb:
         # (data ->> 'name') = 'Fred'  (PG: ->> binds tighter than =)
         pred = jb.get_text(DocumentTable.payload, "name") == "Fred"
         sql = pred.render_sql(params)
-        assert sql == "documents.payload ->> $1 = $2"
+        assert sql == "(documents.payload ->> $1) = $2"
         assert params == ["name", "Fred"]
 
     def test_path_match_at(self):
@@ -306,3 +306,10 @@ class TestFts:
         # ORDER BY should append DESC because ts_rank's FunctionCall doesn't
         # opt out of direction suffixing.
         assert sql.rstrip().endswith("DESC")
+
+
+def test_jsonb_concat_then_delete():
+    params = []
+    expr = jb.delete_key(jb.concat(DocumentTable.payload, "{}"), "k")
+    assert expr.render_sql(params) == "(documents.payload || $1) - $2"
+    assert params == ["{}", "k"]

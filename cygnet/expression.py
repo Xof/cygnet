@@ -234,15 +234,14 @@ class PrefixOp:
 class SuffixOp:
     """Suffix operator: renders as 'expr OP', e.g., accounts.email IS NULL.
 
-    Unlike PrefixOp, no parens are added — suffix SQL operators (IS NULL,
-    IS NOT NULL) bind tightly enough that parens would be unusual.
+    Group compound operands so the suffix applies to the whole expression.
     """
 
     operand: Any
     op: str
 
     def render_sql(self, params: list[Any]) -> str:
-        return f"{self.operand.render_sql(params)} {self.op}"
+        return f"{Predicate._render_operand(self.operand, params)} {self.op}"
 
     def __and__(self, other: Any) -> Predicate:
         return Predicate(self, "AND", other)

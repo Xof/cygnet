@@ -9,6 +9,8 @@
 
 ## Bug Fixes:
 
+* Nested SQL operators now preserve the Python expression tree. For example, `(T.a + 1) * 2` previously multiplied only the bound values, returning 5 instead of 8 for `a = 3`. This also fixes grouping in comparisons, JSONB operations and null checks (#55).
+
 * A foreign key is no longer rejected for pointing at a nullable primary key. `Annotated[int | None, cygnet.DBKey]` is the precise annotation for a database-assigned key — the attribute genuinely is `None` between construction and `INSERT`, which is what lets `INSERT` omit the column — but the FK type check unwrapped `Optional` only on the referencing side, so an `int` foreign key targeting an `int | None` key compared unequal and was reported as a type mismatch. Both sides are now unwrapped; a genuine mismatch such as `str | None` against `int | None` still raises, since it is the base types that are compared.
 * Foreign-key type errors are no longer replaced by `AttributeError`. Formatting the mismatch message called `.__name__` on the annotated type, which `types.UnionType` does not have, so any mismatch involving a union on either side raised `AttributeError` naming neither the model nor the field, exactly where the diagnostic was needed. Both messages now render types union-safely, and parameterised generics keep their parameters (`list[str]`, not `list`).
 * A `ForeignKey()` target that is not a class — `ForeignKey(int | None)`, `ForeignKey(42)` — now raises `TypeError: Model.field: foreign key target int | None is not a dataclass` instead of an `AttributeError` from reading `__name__` off the target. The target is rejected before `TableMeta` is built for it, so a failed model leaves no entry in the metadata cache for either the model or the bad target.

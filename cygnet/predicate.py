@@ -171,9 +171,8 @@ class Predicate(_InfixOps):
         # appear in the final SQL — otherwise $N indexes won't align with
         # the values in params.  executor.py relies on this when stitching
         # SELECT list + WHERE + GROUP BY + ORDER BY together.
-        # Logical connectives (AND/OR) wrap their children in parens to
-        # preserve grouping.  Comparison operators don't — the operands
-        # are either column refs or $N placeholders, which need no parens.
+        # AND/OR always group their children. Other operators group
+        # compound operands in _render_operand to preserve the Python tree.
         if self.op in ("AND", "OR"):
             left_sql = f"({self.left.render_sql(params)})"
             right_sql = f"({self.right.render_sql(params)})"
@@ -201,7 +200,7 @@ class Predicate(_InfixOps):
                 and hasattr(self.left, "render_sql")
             ):
                 keyword = "IS NULL" if self.op == "=" else "IS NOT NULL"
-                return f"{self.left.render_sql(params)} {keyword}"
+                return f"{self._render_operand(self.left, params)} {keyword}"
             left_sql = self._render_operand(self.left, params)
             right_sql = self._render_operand(self.right, params)
 
@@ -220,7 +219,12 @@ class Predicate(_InfixOps):
         # value in the final list, even when sibling subtrees contribute
         # parameters in between.
         if hasattr(value, "render_sql"):
+            # Lazy import: expression imports Predicate.
+            from .expression import PrefixOp, SuffixOp, _Exists
+
             result: str = value.render_sql(params)
+            if isinstance(value, (Predicate, PrefixOp, SuffixOp, _Exists)):
+                return f"({result})"
             return result
         params.append(value)
         return f"${len(params)}"
