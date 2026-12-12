@@ -13,10 +13,6 @@ on:
   release:
     types: [published]
 
-# Match ci.yml: opt JS-based actions into Node 24 ahead of the Node 20 removal.
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-
 jobs:
   publish:
     name: Build and publish to PyPI
@@ -35,9 +31,9 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
