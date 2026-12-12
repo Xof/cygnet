@@ -36,7 +36,8 @@ class TestCTESQL:
         active_cte = cygnet.cte("active", active)
         await cygnet.SELECT(db, active_cte.name).WITH(active_cte).FROM(active_cte)
         assert db.last_sql.startswith(
-            "WITH active AS (SELECT accounts.id, accounts.name FROM accounts) "
+            "WITH active(id, name) AS "
+            "(SELECT accounts.id, accounts.name FROM accounts) "
             "SELECT active.name FROM active"
         )
 
@@ -106,8 +107,8 @@ class TestCTESQL:
             .JOIN(b, ON=a.id == b.id)
         )
         sql = db.last_sql
-        assert sql.startswith("WITH a AS (")
-        assert "), b AS (" in sql
+        assert sql.startswith("WITH a(id) AS (")
+        assert "), b(id, points) AS (" in sql
         assert "SELECT a.id, b.points FROM a INNER JOIN b ON a.id = b.id" in sql
 
     async def test_multiple_with_calls_chain(self):
@@ -122,8 +123,8 @@ class TestCTESQL:
             cygnet.SELECT(db, ScoreTable.id).FROM(ScoreTable),
         )
         await cygnet.SELECT(db, a.id).WITH(a).WITH(b).FROM(a)
-        assert "WITH a AS (" in db.last_sql
-        assert "), b AS (" in db.last_sql
+        assert "WITH a(id) AS (" in db.last_sql
+        assert "), b(id) AS (" in db.last_sql
 
     async def test_cte_param_numbering_monotonic(self):
         """Bind params from the inner CTE come before outer params, with
@@ -214,5 +215,5 @@ class TestRecursiveCTESQL:
             .JOIN(rec, ON=regular.id == rec.n)
         )
         sql = db.last_sql
-        assert sql.startswith("WITH RECURSIVE regular AS (")
+        assert sql.startswith("WITH RECURSIVE regular(id, name) AS (")
         assert "), rec(n) AS (" in sql

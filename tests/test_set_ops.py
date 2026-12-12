@@ -259,7 +259,8 @@ class TestSetOpPrecedence:
         c = cygnet.SELECT(db, names.name).FROM(names)
         await a.UNION(b).INTERSECT(c)
         assert db.last_sql.startswith(
-            "WITH names AS (SELECT accounts.name FROM accounts) (SELECT names.name"
+            "WITH names(name) AS (SELECT accounts.name FROM accounts) "
+            "(SELECT names.name"
         )
         assert db.last_sql.endswith(") INTERSECT (SELECT names.name FROM names)")
 

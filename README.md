@@ -898,6 +898,17 @@ counts = cygnet.cte(
 )
 ```
 
+Either way the names are rendered as the CTE's column list
+(`WITH counts(id, n) AS (…)`), so they are the names PostgreSQL uses.
+Inferred names are the fields' attribute names: a field `user_name`
+declared with `Column("uname")` appears as `cte.user_name`. Column names must be Python
+identifiers that don't start with `_` or collide with the CTE's own
+attributes (`pk`, `fields`, `table_name`, …); rename with `columns=[…]`.
+A bare `SELECT(db).WITH(c).FROM(c)` returns namedtuples.
+
+`UPDATE` and `DELETE` take `.WITH()` too, so `UPDATE … FROM(cte)` and
+`DELETE … USING(cte)` work.
+
 Multiple CTEs compose, either via repeated `.WITH()` or in one call:
 
 ```python
@@ -923,6 +934,9 @@ rows = await cygnet.SELECT(db, counter.n).WITH(counter).FROM(counter)
 
 When a recursive CTE appears in a `WITH(…)` list, the rendered SQL
 uses `WITH RECURSIVE` for the whole list (PG's syntax requirement).
+Anchor and step are joined with `UNION ALL`; pass
+`recursive_cte(..., union=True)` for `UNION`, which discards repeated
+rows and so stops a traversal over cyclic data.
 
 ### Transactions
 

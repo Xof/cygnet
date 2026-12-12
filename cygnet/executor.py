@@ -220,6 +220,50 @@ class Executor:
         rows = await self._db.execute(sql, params)
         return self._map_select(b, rows)
 
+    def _render_with_prefix(self, ctes: list[Any], params: list[Any]) -> str:
+        # WITH prefix: each CTE renders as `name(cols) AS (inner_sql)`,
+        # joined by ", ".  Shared by SELECT, UPDATE and DELETE, each of which
+        # must call it before rendering anything else so that CTE params
+        # come first and $N numbering stays monotonic across the statement
+        # (ADR 0017).  Inner SQL is rendered through _render_select itself.
+        # Recursive CTEs render as `name(cols) AS (anchor UNION [ALL] step)`;
+        # if ANY of the WITH-list entries is recursive, PG requires the
+        # WITH RECURSIVE keyword on the whole list (not per-CTE).
+        #
+        # The column-alias list is emitted for every CTE, not only recursive
+        # ones (#59): it is what makes the names stamped on the CTE object
+        # (explicit columns=[...] or inferred) the names PG defines, rather
+        # than whatever PG derives for each select-list item (`count`,
+        # `?column?`, a case-folded name).
+        #
+        # Anchor and step are each rendered with the SAME params list,
+        # in declaration order: anchor params come before step params.
+        # Nested CTEs (CTE referencing another CTE) work because the inner
+        # SELECTs reference CTE names as plain table identifiers; the
+        # WITH-list itself is flat at render time.
+        if not ctes:
+            return ""
+        parts = []
+        any_recursive = False
+        for c in ctes:
+            cols = ", ".join(quote_ident(col) for col in c._cols)
+            if isinstance(c, RecursiveCTE):
+                any_recursive = True
+                if c.anchor is None or c.step is None:
+                    raise ValueError(
+                        f"recursive CTE {c._name!r} is missing its anchor or step"
+                    )
+                anchor_sql = self._render_select(c.anchor, params)
+                step_sql = self._render_select(c.step, params)
+                parts.append(
+                    f"{c._name}({cols}) AS ({anchor_sql} {c._union_kw} {step_sql})"
+                )
+            else:
+                inner_sql = self._render_select(c._builder, params)
+                parts.append(f"{c._name}({cols}) AS ({inner_sql})")
+        with_kw = "WITH RECURSIVE" if any_recursive else "WITH"
+        return f"{with_kw} {', '.join(parts)} "
+
     def _render_select(self, b: Any, params: list[Any]) -> str:
         # FROM is normally required, but a SELECT with explicit columns
         # and no FROM is valid PG (`SELECT 1`, `SELECT now()`, recursive
@@ -233,44 +277,7 @@ class Executor:
                 "SELECT requires FROM or explicit columns; neither was supplied"
             )
 
-        # WITH prefix: each CTE renders as `name AS (inner_sql)`, joined
-        # by ", ".  Inner SQL is rendered through the same _render_select
-        # path so $N numbering stays monotonic across the whole query —
-        # CTE params come first, then the outer SELECT's params.
-        # Recursive CTEs render as `name AS (anchor UNION ALL step)`; if
-        # ANY of the WITH-list entries is recursive, PG requires the
-        # WITH RECURSIVE keyword on the whole list (not per-CTE).
-        #
-        # Anchor and step are each rendered with the SAME params list,
-        # in declaration order: anchor params come before step params.
-        # This is a self-recursive call into _render_select, which is
-        # safe — the CTE bodies are themselves SelectBuilders with no
-        # shared state to corrupt.  Nested CTEs (CTE referencing another
-        # CTE) work because the inner SELECTs reference CTE names as
-        # plain table identifiers; the WITH-list itself is flat at
-        # render time.
-        cte_prefix = ""
-        if b._ctes:
-            parts = []
-            any_recursive = False
-            for c in b._ctes:
-                if isinstance(c, RecursiveCTE):
-                    any_recursive = True
-                    if c.anchor is None or c.step is None:
-                        raise ValueError(
-                            f"recursive CTE {c._name!r} is missing its anchor or step"
-                        )
-                    anchor_sql = self._render_select(c.anchor, params)
-                    step_sql = self._render_select(c.step, params)
-                    cols = ", ".join(quote_ident(col) for col in c._cols)
-                    parts.append(
-                        f"{c._name}({cols}) AS ({anchor_sql} UNION ALL {step_sql})"
-                    )
-                else:
-                    inner_sql = self._render_select(c._builder, params)
-                    parts.append(f"{c._name} AS ({inner_sql})")
-            with_kw = "WITH RECURSIVE" if any_recursive else "WITH"
-            cte_prefix = f"{with_kw} {', '.join(parts)} "
+        cte_prefix = self._render_with_prefix(b._ctes, params)
 
         if b._columns:
             # Explicit column selection: render each SQLRenderable.
@@ -341,7 +348,13 @@ class Executor:
                     # statement.
                     inner_sql = self._render_select(jt._builder, params)
                     on_sql = on_pred.render_sql(params)
-                    sql += f" {kind} JOIN LATERAL ({inner_sql}) {jt._name} ON {on_sql}"
+                    # The alias list matters here as it does for a CTE
+                    # (#59): it defines the names lat.<col> refers to.
+                    lat_cols = ", ".join(quote_ident(col) for col in jt._cols)
+                    sql += (
+                        f" {kind} JOIN LATERAL ({inner_sql}) "
+                        f"{jt._name}({lat_cols}) ON {on_sql}"
+                    )
                 else:
                     on_sql = on_pred.render_sql(params)
                     join_clause = jt._meta.sql_table
@@ -549,7 +562,8 @@ class Executor:
 
             return map_join
 
-        # 3. Simple query → dataclass instance via the table's row_builder,
+        # 3. Simple query → dataclass instance (namedtuple for a CTE /
+        #    Lateral source, #68.1) via the table's row_builder,
         #    returned directly (no wrapper frame on the hottest mapping path).
         #    The annotation pins the Any-typed attribute to the declared return.
         build: Callable[[Any], Any] = b._table._meta.row_builder
@@ -1217,6 +1231,9 @@ class Executor:
             raise ValueError("UPDATE requires SET(table, …) before WHERE / await")
         params: list[Any] = []
         meta = b._table._meta
+        # WITH renders first so CTE params take the lowest $N (ADR 0017);
+        # it lets UPDATE … FROM read from a CTE (#68.2).
+        with_prefix = self._render_with_prefix(b._ctes, params)
 
         if b._obj is not None:
             # Type check: reject if the object's class doesn't match the table.
@@ -1274,7 +1291,7 @@ class Executor:
         if not set_clauses:
             raise ValueError("UPDATE SET requires at least one field")
 
-        sql = f"UPDATE {meta.sql_table} SET {', '.join(set_clauses)}"
+        sql = f"{with_prefix}UPDATE {meta.sql_table} SET {', '.join(set_clauses)}"
 
         # UPDATE … FROM other_tables: PG-specific extension for join-like
         # updates where the SET values reference columns from another
@@ -1329,7 +1346,9 @@ class Executor:
         meta = b._table._meta
         # WHERE is mandatory for DELETE (safety rail).
         checked = self._check_predicates(b._predicates, "DELETE")
-        sql = f"DELETE FROM {meta.sql_table}"
+        # Same ordering rule as render_update: WITH params come first.
+        sql = self._render_with_prefix(b._ctes, params)
+        sql += f"DELETE FROM {meta.sql_table}"
         # USING other_tables: PG-specific extension.  Emitted between
         # FROM and WHERE; the join condition lives in WHERE itself.
         if b._using_tables:
@@ -1492,7 +1511,8 @@ class Executor:
         (``strict=True``); both originate in ``meta._make_row_builder``.  The
         implicit-column SELECTs the executor emits guarantee
         ``len(row) == len(meta.fields)``, so this only surfaces on a
-        misbehaving adapter.
+        misbehaving adapter.  For a CTE / Lateral / RecursiveCTE source the
+        builder is the namedtuple constructor from cte.py (#68.1).
         """
         # Every row produces a NEW dataclass instance — no caching, no
         # identity map, no de-duplication.  Two SELECTs that return the
