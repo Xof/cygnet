@@ -111,17 +111,31 @@ class TableProxy[T]:
         # an exception's __repr__), and we want the guard to short-circuit
         # those nested calls cleanly rather than half-initialise twice.
         self._initialised = True
-        self._meta = TableMeta(target_cls)
-        # Aliased proxies (.AS("name")) carry _alias; the cached "main"
-        # proxy returned by Table(cls) does not.  None is the unaliased
-        # default — _sql_name resolves it to the meta's table name.
-        self._alias: str | None = None
-        # Stamp a ColumnProxy onto the proxy for every field in the model.
-        # This is what makes T.name, T.email, etc. resolve to proxies.
-        # After this loop, attribute access is plain Python — no __getattr__
-        # magic — which keeps IDE autocompletion and type-checking simple.
-        for f in self._meta.fields:
-            setattr(self, f.attr_name, ColumnProxy(self, f))
+        try:
+            self._meta = TableMeta(target_cls)
+            # Aliased proxies (.AS("name")) carry _alias; the cached "main"
+            # proxy returned by Table(cls) does not.  None is the unaliased
+            # default — _sql_name resolves it to the meta's table name.
+            self._alias: str | None = None
+            # Stamp a ColumnProxy onto the proxy for every field in the model.
+            # This is what makes T.name, T.email, etc. resolve to proxies.
+            # After this loop, attribute access is plain Python — no
+            # __getattr__ magic — which keeps IDE autocompletion and
+            # type-checking simple.
+            for f in self._meta.fields:
+                setattr(self, f.attr_name, ColumnProxy(self, f))
+        except Exception:
+            # #33, mirroring TableMeta's S26 guard: __new__ cached this
+            # instance before the build ran, and the flag above is already
+            # set.  The WeakValueDictionary alone does not evict it — the
+            # failing frame (reachable from a held traceback) keeps self
+            # alive — so the next Table(cls) would get the cache hit, take
+            # the early return, and receive a proxy with no _meta.  Evict
+            # only our own entry, so a failure never discards a proxy some
+            # other call installed.
+            if _proxy_cache.get(target_cls) is self:
+                del _proxy_cache[target_cls]
+            raise
 
     @property
     def _sql_name(self) -> str:

@@ -176,12 +176,6 @@ class TableMeta:
             return
 
         self.cls = target_cls
-        # Default table name: lowercase class name + "s".
-        # @cygnet.table("override") sets __cygnet_table__ to bypass this.
-        self.table_name: str = (
-            getattr(target_cls, "__cygnet_table__", None)
-            or target_cls.__name__.lower() + "s"
-        )
         self.fields: list[FieldMeta] = []
         self.pk: FieldMeta | None = None
         # Position of the PK within self.fields, cached at introspection so the
@@ -199,6 +193,18 @@ class TableMeta:
         # instance instead of recursing forever.
         try:
             self._introspect_fields()
+            # Default table name: lowercase class name + "s".
+            # @cygnet.table("override") sets __cygnet_table__ to bypass this.
+            # Derived here, behind pass 1's is-a-dataclass guard and inside
+            # the evicting try, because target_cls.__name__ raises
+            # AttributeError for a non-class target (42, int | None) and
+            # would otherwise escape before eviction.  Neither pass reads
+            # table_name; it is set before _initialised so a re-entrant
+            # (self/mutual FK) lookup still sees a complete instance.
+            self.table_name: str = (
+                getattr(target_cls, "__cygnet_table__", None)
+                or target_cls.__name__.lower() + "s"
+            )
             self._initialised = True
             self._validate_foreign_keys()
             # Constructor strategy is decided once here, now that self.fields is
@@ -222,9 +228,12 @@ class TableMeta:
         # (duplicate PK, frozen+DBKey, multiple ForeignKey, PK-vs-FK conflict,
         # exactly-one-PK) live here; target-aware FK validation is pass 2
         # (_validate_foreign_keys).
-        if not dataclasses.is_dataclass(self.cls):
+        # isinstance(type) first: is_dataclass() is also true for a dataclass
+        # *instance*, which is not a model.  _type_name because a non-class
+        # target has no __name__ to put in the message.
+        if not (isinstance(self.cls, type) and dataclasses.is_dataclass(self.cls)):
             raise TypeError(
-                f"{self.cls.__name__} is not a dataclass — "
+                f"{_type_name(self.cls)} is not a dataclass — "
                 f"CYGNET requires dataclasses as model objects"
             )
 
