@@ -26,3 +26,7 @@ OQ4 is resolved: `TableSourceProtocol` / `MetaProtocol` in `cygnet/expression.py
 type the surface that `TableProxy`, `CTE`, `RecursiveCTE` and `Lateral` share, and the
 `# type: ignore` annotations in `cte.py` are gone. The Protocol is structural and not
 `runtime_checkable`, so conformance is checked by mypy only.
+
+## Addendum (2026-12-12), continued
+
+OQ3 is resolved by removing the problem: `PsycopgDB` now uses `AsyncRawCursor` and no longer rewrites `$N` to `%s` by regex, so `lit()` text is no longer scanned for placeholders (ADR 0016 addendum). OQ2 remains open; the record's status stays Proposed for that reason.

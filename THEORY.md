@@ -9,7 +9,7 @@ rather than repeating it.
 This document synthesises the project's decision record and cites each decision by
 the id used in that record — the foundation/API/safety/parameter/DB/caching/
 composition/testing entries `F1`–`T4`, the "Trade-offs explicitly deferred" list,
-and the open questions `OQ1`–`OQ4` — so the narrative stays self-contained. (That
+and the open questions `OQ1`–`OQ4` (all but `OQ2` since resolved by addenda) — so the narrative stays self-contained. (That
 record, the project's Architecture Decision Record, lives in
 [docs/adr/](docs/adr/README.md), one file per decision.) The per-feature
 design rationale worth preserving has been folded into the
@@ -95,7 +95,15 @@ executing, because rendering is a separate, stateless pass owned by the executor
 **`cte.py`** is the odd one out: `CTE`, `RecursiveCTE`, and `Lateral` are not
 `TableProxy` subclasses but *duck-type* enough of its surface
 (`_sql_name`, `_meta`, `_alias`, plus stamped `ColumnProxy` attributes) that the
-executor renders them through the same `FROM`/`JOIN` paths as a real table.
+executor renders them through the same `FROM`/`JOIN` paths as a real table. Their column names are
+inferred from Python attribute names and always rendered as an explicit
+`name(c1, …) AS` alias list, which is what makes `cte.col` mean what it says even
+when the inner SQL column has another name (ADR 0023 addendum).
+
+**`ident.py`** is a leaf that turns a stored column or table name into SQL text. Names
+stay raw everywhere in `meta` because they are compared with catalog values and
+user-supplied column lists; only the renderers quote, and only when PostgreSQL's own
+`quote_ident()` would (ADR 0039).
 
 **`psycopg_db.py`** and **`asyncpg_db.py`** sit outside the core entirely — they are
 the two reference adapters (psycopg3 and asyncpg), each the sole importer of its own
@@ -242,6 +250,13 @@ detail.
   once translated to `%s` at the edge with a regex, which mis-handled `%`
   operators, `$1` inside literals, and repeated or reordered references; it now
   runs on psycopg's `AsyncRawCursor` (psycopg ≥ 3.2), which takes `$N` natively.
+- **Quote like `quote_ident()`, at render time (ADR 0039).** Always quoting would change
+  the SQL for every ordinary name, and quoting every keyword would quote `name` and
+  `value`; neither buys correctness, so names go bare unless PostgreSQL itself would
+  quote them (non-lowercase-snake shape, or a reserved/col_name/type_func_name keyword
+  from a PG 18 snapshot). The price is that the snapshot must be regenerated for a new
+  major version, that quoted names become case-sensitive, and that CTE names, `.AS()`
+  aliases and `ON CONSTRAINT` names remain unquoted.
 - **Safety rails that fail loudly (`S1`–`S4`).** `UPDATE`/`DELETE` without `WHERE`
   raises; `AppKey`+`None` raises; empty `SET` raises; unknown kwargs raise. The
   unifying principle: a *silent no-op is the dangerous kind of safety rail* because
@@ -283,9 +298,11 @@ detail.
 
 Decisions consciously *deferred* (not bugs — ADR "Trade-offs explicitly deferred"):
 per-field IDE autocomplete on `T.col` (needs a mypy plugin; `python -m cygnet.stubs`
-is the stopgap), composite primary keys, per-branch set-op `ORDER BY`, and the
-`save()` upsert-refresh gap. The live versions of these are tracked as `OQ1`–`OQ4`
-in the project's decision record.
+is the stopgap), composite primary keys, per-branch `ORDER BY` on the *left* set-op
+operand (right operands are parenthesised and keep theirs), the `save()` upsert gap for
+columns it did send, and the `op()` factory-factory. Of the open questions, `OQ1`
+(upsert `RETURNING`, ADR 0037), `OQ3` (the `$N` regex, gone with `AsyncRawCursor`) and
+`OQ4` (`TableSourceProtocol`) are resolved; only `OQ2` (`op()`) is still open.
 
 ## Invariants, and why they hold
 
