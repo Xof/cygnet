@@ -54,27 +54,29 @@ def _type_name(t: object) -> str:
     needed.  Wider unions reach here because _unwrap_optional deliberately
     leaves them alone.
 
-    `type(t) is type` separates plain classes from unions and parameterised
-    generics, which is what this message needs.  A naive
+    `isinstance(t, type)` separates classes from unions and parameterised
+    generics, which is what this message needs.  It holds for classes with a
+    custom metaclass (ABCMeta, EnumMeta, _ProtocolMeta) too, so they render
+    as `Colour` rather than `<enum 'Colour'>`.  It is false for
+    `types.GenericAlias` and `types.UnionType` on our >=3.12 floor (older
+    versions answered True for GenericAlias).  A naive
     `getattr(t, "__name__", ...)` check is wrong: PEP 585 generics like
     `list[str]` carry `__name__` on their origin class (`'list'`), and
     `typing.Optional[int].__name__` is `'Optional'`, so in both cases the
     parameters would silently vanish from the message.
 
-    It is not a general class test, and deliberately so.  A class with a
-    custom metaclass (ABCMeta, EnumMeta, _ProtocolMeta) fails `type(t) is
-    type` and falls through to `str(t)`, rendering as `<enum 'Colour'>`
-    rather than `Colour` — wordier than `__name__`, but it still names the
-    class, and no input produces a crash.  Tightening this to catch
-    metaclasses is not worth reintroducing the risk the fallback exists to
-    remove.
+    Mirrors cygnet.stubs._format_type, with one deliberate difference: this
+    renders `__name__`, not `__qualname__`.  Stubs emit source that must
+    resolve a nested class as `Outer.Inner`; here the text is a diagnostic,
+    and the other messages in this module use `cls.__name__`.  A function-local
+    class would otherwise show a `<locals>` segment.
 
-    Mirrors cygnet.stubs._format_type.  Duplicated rather than shared: stubs
-    reaches meta transitively (stubs -> proxy -> meta), so a module-level
-    import back would be a cycle, and a function-local import is not worth
-    it to save three lines in a validation path.
+    Duplicated rather than shared: stubs reaches meta transitively
+    (stubs -> proxy -> meta), so a module-level import back would be a
+    cycle, and a function-local import is not worth it to save three lines
+    in a validation path.
     """
-    if type(t) is type:
+    if isinstance(t, type):
         return t.__name__
     return str(t)
 
