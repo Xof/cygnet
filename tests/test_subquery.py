@@ -62,7 +62,10 @@ class TestSubqueryRender:
         any_log = cygnet.SELECT(db, cygnet.lit("1")).FROM(LogTable)
         await cygnet.SELECT(db).FROM(AccountTable).WHERE(~cygnet.exists(any_log))
         sql = db.last_sql
-        assert "NOT EXISTS (" in sql
+        assert sql == (
+            "SELECT accounts.id, accounts.name, accounts.email FROM accounts "
+            "WHERE (NOT EXISTS (SELECT 1 FROM log_entries))"
+        )
         # The "NOT (EXISTS …)" PrefixOp shape would have an extra paren
         # group; we explicitly avoid that.
         assert "NOT (EXISTS" not in sql
@@ -77,7 +80,10 @@ class TestSubqueryRender:
         # to the unnegated form rather than producing `NOT NOT EXISTS`.
         await cygnet.SELECT(db).FROM(AccountTable).WHERE(~~cygnet.exists(any_log))
         sql = db.last_sql
-        assert "EXISTS (" in sql
+        assert sql == (
+            "SELECT accounts.id, accounts.name, accounts.email FROM accounts "
+            "WHERE (EXISTS (SELECT 1 FROM log_entries))"
+        )
         assert "NOT EXISTS" not in sql
         assert "NOT (" not in sql
 
@@ -194,3 +200,14 @@ class TestSubqueryValidation:
         db = FakeDB()
         with pytest.raises(TypeError, match="SelectBuilder"):
             cygnet.exists(cygnet.INSERT(db))  # type: ignore[arg-type]
+
+
+class TestExistsConnectives:
+    async def test_exists_or_predicate(self):
+        """#73.2: _Exists.__or__ (AND was already covered)."""
+        db = FakeDB(rows=[])
+        any_log = cygnet.SELECT(db, cygnet.lit("1")).FROM(LogTable)
+        params: list = []
+        sql = (cygnet.exists(any_log) | (AccountTable.id == 1)).render_sql(params)
+        assert sql == "(EXISTS (SELECT 1 FROM log_entries)) OR (accounts.id = $1)"
+        assert params == [1]

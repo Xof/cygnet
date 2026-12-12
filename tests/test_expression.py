@@ -325,3 +325,26 @@ class TestPlainValueOperands:
             cygnet.SELECT(FakeDB(), AccountTable.name).FROM(AccountTable).GROUP_BY(
                 "name"
             )
+
+
+class TestLogicalConnectivesOnNonPredicates:
+    """#73.2: the AND/OR/NOT operators on expression types other than
+    Predicate each build their own wrapper, so each needs its own pin."""
+
+    def test_invert_is_null_wraps_in_not(self):
+        # ~ is the general NOT wrapping, not a rewrite to IS NOT NULL.
+        params: list = []
+        sql = (~cygnet.is_null(AccountTable.email)).render_sql(params)
+        assert sql == "NOT (accounts.email IS NULL)"
+        assert params == []
+
+    def test_function_call_and_or(self):
+        starts = cygnet.fn("starts_with")(AccountTable.name, "F")
+        params: list = []
+        sql = (starts & (AccountTable.id == 1)).render_sql(params)
+        assert sql == "(starts_with(accounts.name, $1)) AND (accounts.id = $2)"
+        assert params == ["F", 1]
+        params = []
+        sql = (starts | (AccountTable.id == 1)).render_sql(params)
+        assert sql == "(starts_with(accounts.name, $1)) OR (accounts.id = $2)"
+        assert params == ["F", 1]

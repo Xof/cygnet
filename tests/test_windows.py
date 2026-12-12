@@ -6,8 +6,6 @@ from __future__ import annotations
 import dataclasses
 from typing import Annotated
 
-import pytest  # noqa: F401  (used by future xfail/raises tests)
-
 import cygnet
 import cygnet.functions as f
 from cygnet.annotations import DBKey
@@ -153,3 +151,23 @@ class TestWindowSQL:
         )
         sql = expr.render_sql(params)
         assert "ORDER BY employees.salary DESC, employees.id ASC" in sql
+
+
+class TestWindowLogicalConnectives:
+    """#73.2: WindowExpression carries its own &, | and ~ (they are not
+    inherited from FunctionCall), so each needs a render pin."""
+
+    def test_and_or_invert(self):
+        w = f.rank().OVER(order_by=[EmployeeTable.salary])
+        over = "rank() OVER (ORDER BY employees.salary ASC)"
+        params: list = []
+        sql = (w & (EmployeeTable.id == 1)).render_sql(params)
+        assert sql == f"({over}) AND (employees.id = $1)"
+        assert params == [1]
+        params = []
+        sql = (w | (EmployeeTable.id == 1)).render_sql(params)
+        assert sql == f"({over}) OR (employees.id = $1)"
+        assert params == [1]
+        params = []
+        assert (~w).render_sql(params) == f"NOT ({over})"
+        assert params == []

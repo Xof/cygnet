@@ -66,27 +66,35 @@ class TestSetOps:
         right = cygnet.SELECT(db, CityTable.name).FROM(CityTable)
         await left.UNION(right)
         sql = db.last_sql
-        assert "SELECT accounts.name FROM accounts" in sql
-        assert " UNION " in sql
-        assert "SELECT cities.name FROM cities" in sql
+        assert sql == (
+            "SELECT accounts.name FROM accounts UNION (SELECT cities.name FROM cities)"
+        )
 
     async def test_union_all_preserves_duplicates(self):
         db = FakeDB(rows=[])
         left = cygnet.SELECT(db, AccountTable.name).FROM(AccountTable)
         right = cygnet.SELECT(db, CityTable.name).FROM(CityTable)
         await left.UNION_ALL(right)
-        assert " UNION ALL " in db.last_sql
+        assert db.last_sql == (
+            "SELECT accounts.name FROM accounts "
+            "UNION ALL (SELECT cities.name FROM cities)"
+        )
 
     async def test_intersect_and_except(self):
         db = FakeDB(rows=[])
         left = cygnet.SELECT(db, AccountTable.name).FROM(AccountTable)
         await left.INTERSECT(cygnet.SELECT(db, CityTable.name).FROM(CityTable))
-        assert " INTERSECT " in db.last_sql
+        assert db.last_sql == (
+            "SELECT accounts.name FROM accounts "
+            "INTERSECT (SELECT cities.name FROM cities)"
+        )
 
         db2 = FakeDB(rows=[])
         left2 = cygnet.SELECT(db2, AccountTable.name).FROM(AccountTable)
         await left2.EXCEPT_(cygnet.SELECT(db2, CityTable.name).FROM(CityTable))
-        assert " EXCEPT " in db2.last_sql
+        assert db2.last_sql == (
+            "SELECT accounts.name FROM accounts EXCEPT (SELECT cities.name FROM cities)"
+        )
 
     async def test_chained_set_ops(self):
         """`a UNION b UNION ALL c` chains in declaration order."""
@@ -96,10 +104,12 @@ class TestSetOps:
         c = cygnet.SELECT(db, AccountTable.email).FROM(AccountTable)
         await a.UNION(b).UNION_ALL(c)
         sql = db.last_sql
-        assert " UNION " in sql
-        assert " UNION ALL " in sql
-        # The first UNION should appear before the UNION ALL.
-        assert sql.index(" UNION ") < sql.index(" UNION ALL ")
+        # Same-precedence operators chain in declaration order without
+        # wrapping the left side.
+        assert sql == (
+            "SELECT accounts.name FROM accounts UNION (SELECT cities.name FROM cities) "
+            "UNION ALL (SELECT accounts.email FROM accounts)"
+        )
 
     async def test_compound_order_by_limit_applies_to_whole(self):
         """ORDER BY / LIMIT chained AFTER the set-op apply to the

@@ -266,9 +266,9 @@ async def get[T](db: DBAdapter, table: TableProxy[T], **pk_kwargs: Any) -> T | N
     the correct concrete type for the model under inspection.
     """
     meta = table._meta
-    # Defensive: TableMeta now enforces "exactly one PK" at introspection
-    # time, so this branch is unreachable through the public API.  Kept as
-    # a clear error in case meta.pk is set None elsewhere in future work.
+    # Model tables always have a PK (TableMeta enforces exactly one), but
+    # PK-less sources such as CTEs report meta.pk None and reach this branch
+    # through the public API, e.g. cygnet.get(db, some_cte, id=1).
     if meta.pk is None:
         raise TypeError(f"{meta.cls.__name__} has no primary key")
     # Validate the kwarg name explicitly so a wrong key (e.g. user_id when

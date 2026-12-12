@@ -12,6 +12,7 @@ import pytest
 
 import cygnet
 from cygnet.annotations import AppKey
+from cygnet.builders import _OnConflictSpec
 from tests.conftest import Account, AccountTable, Event, EventTable, FakeDB
 
 
@@ -36,7 +37,10 @@ class TestOnConflictRender:
             .VALUES(Account(id=None, name="Fred", email="fred@example.com"))
             .ON_CONFLICT_DO_NOTHING()
         )
-        assert "ON CONFLICT DO NOTHING" in db.last_sql
+        assert db.last_sql == (
+            "INSERT INTO accounts (name, email) VALUES ($1, $2) "
+            "ON CONFLICT DO NOTHING RETURNING id"
+        )
         # No target parens between ON CONFLICT and DO NOTHING.
         assert "ON CONFLICT (" not in db.last_sql
         # RETURNING still emitted on DBKey models.
@@ -403,3 +407,48 @@ class TestOnConflictColumnsBelongToTarget:
             .sql()
         )
         assert "ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name" in sql
+
+
+class TestOnConflictResidualErrors:
+    """#73.2: error paths the builder methods cannot reach on their own
+    (the spec invariants) or that only fire at render time (target and
+    EXCLUDED columns are not type-checked when chained)."""
+
+    def test_spec_update_without_set_values_raises(self):
+        # The builder methods always supply one of the two, so only a
+        # directly constructed spec can omit both.
+        with pytest.raises(ValueError, match="requires SET values"):
+            _OnConflictSpec(target=(AccountTable.email,), action="update")
+
+    def test_spec_update_with_both_set_forms_raises(self):
+        # Via the builder, _require_no_action rejects the second action
+        # call first, so this invariant is only reachable on the spec.
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            _OnConflictSpec(
+                target=(AccountTable.email,),
+                action="update",
+                set_kwargs={"name": "x"},
+                excluded_cols=(AccountTable.name,),
+            )
+
+    async def test_non_column_conflict_target_raises(self):
+        db = FakeDB(rows=[(1,)])
+        with pytest.raises(TypeError, match="ON_CONFLICT target must be a ColumnProxy"):
+            await (
+                cygnet.INSERT(db)
+                .INTO(AccountTable)
+                .VALUES(Account(id=None, name="Fred", email="f@example.com"))
+                .ON_CONFLICT("email")
+                .DO_NOTHING()
+            )
+
+    async def test_non_column_excluded_target_raises(self):
+        db = FakeDB(rows=[(1,)])
+        with pytest.raises(TypeError, match="DO_UPDATE_FROM_EXCLUDED target must be"):
+            await (
+                cygnet.INSERT(db)
+                .INTO(AccountTable)
+                .VALUES(Account(id=None, name="Fred", email="f@example.com"))
+                .ON_CONFLICT(AccountTable.email)
+                .DO_UPDATE_FROM_EXCLUDED("name")
+            )

@@ -172,7 +172,11 @@ class TestRecursiveCTESQL:
         sql = db.last_sql
         assert sql.startswith("WITH RECURSIVE counter(n) AS (")
         assert "SELECT 1" in sql
-        assert "UNION ALL" in sql
+        assert sql == (
+            "WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL "
+            "SELECT counter.n + $1 FROM counter WHERE (counter.n < $2)) "
+            "SELECT counter.n FROM counter"
+        )
         # The recursive step references counter.n on both sides.
         assert "counter.n + $1" in sql
         assert "counter.n < $2" in sql
@@ -217,3 +221,34 @@ class TestRecursiveCTESQL:
         sql = db.last_sql
         assert sql.startswith("WITH RECURSIVE regular(id, name) AS (")
         assert "), rec(n) AS (" in sql
+
+
+class TestCTEResidualCoverage:
+    def test_inference_without_columns_or_from_raises(self):
+        """#73.2: a bare SELECT(db) gives inference nothing to read."""
+        db = FakeDB(rows=[])
+        with pytest.raises(ValueError, match="neither found"):
+            cygnet.cte("c", cygnet.SELECT(db))
+
+    def test_cte_meta_surface(self):
+        # The executor reads these off _meta (table_name for lookups,
+        # pk to skip PK-only paths, cls for error messages).
+        db = FakeDB(rows=[])
+        c = cygnet.cte("c", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        assert c._meta.table_name == "c"
+        assert c._meta.pk is None
+        assert c._meta.cls is type(c)
+
+    async def test_get_on_cte_hits_no_pk_branch(self):
+        # A CTE has no PK, so get() must refuse it rather than build a
+        # WHERE on a column it cannot name.
+        db = FakeDB(rows=[])
+        c = cygnet.cte("c", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        with pytest.raises(TypeError, match="CTE has no primary key"):
+            await cygnet.get(db, c, id=1)
+
+    def test_recursive_cte_meta_surface(self):
+        rc = cygnet.recursive_cte("counter", columns=["n"])
+        assert rc._meta.table_name == "counter"
+        assert rc._meta.pk is None
+        assert rc._meta.cls is type(rc)

@@ -103,7 +103,11 @@ class TestAliasList:
         c.anchor = cygnet.SELECT(db, cygnet.lit("1"))
         c.step = cygnet.SELECT(db, c.n + 1).FROM(c).WHERE(c.n < 3)
         await cygnet.SELECT(db, c.n).WITH(c).FROM(c)
-        assert " UNION ALL SELECT " in db.last_sql
+        assert db.last_sql == (
+            "WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL "
+            "SELECT counter.n + $1 FROM counter WHERE (counter.n < $2)) "
+            "SELECT counter.n FROM counter"
+        )
 
 
 class TestWidthCheck:
@@ -381,7 +385,11 @@ class TestSourcePositions:
             .FROM(AccountTable)
             .LEFT_JOIN(lat, ON=cygnet.lit("true"))
         )
-        assert "LEFT JOIN LATERAL (" in db.last_sql
+        assert db.last_sql == (
+            "SELECT n_logs.total FROM accounts LEFT JOIN LATERAL "
+            "(SELECT count(log_entries.id) FROM log_entries "
+            "WHERE (log_entries.account_id = accounts.id)) n_logs(total) ON true"
+        )
 
 
 class TestColumnNameValidation:
@@ -433,7 +441,7 @@ class TestColumnNameValidation:
         db = FakeDB(rows=[])
         with pytest.raises(ValueError, match="^Lateral 'n_logs'"):
             _recent_lateral(db, ["_x"])
-        with pytest.raises(TypeError, match="a Lateral \('n_logs'\) cannot be"):
+        with pytest.raises(TypeError, match=r"a Lateral \('n_logs'\) cannot be"):
             cygnet.INSERT(db).INTO(_recent_lateral(db, ["total"]))
 
     async def test_explicit_duplicates_rejected(self):
