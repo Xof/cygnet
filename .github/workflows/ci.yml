@@ -25,13 +25,9 @@ on:
   schedule:
     - cron: "0 4 * * 1"
 
-# Opt every JS-based action into Node 24 ahead of the September 2026
-# Node 20 removal.  GitHub honours this env var on the runner and
-# applies it to actions/checkout, actions/upload-artifact, etc.
-# without us needing to bump each action's major version individually.
-# Once the actions ship Node-24-native versions, this can come out.
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+# Every JS action is pinned to a Node-24-native major.  setup-uv is pinned
+# to an exact release because it stopped publishing floating major tags
+# (`@v10` does not resolve) at v8.
 
 # Coverage is combined in-repo, not uploaded to a hosted service.  Every
 # unit and integration leg writes its own named coverage data file and
@@ -62,13 +58,13 @@ jobs:
         python-version: ["3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # OQ3 migration: uv is now canonical (justfile + ci.yml both run
-      # through it).  setup-uv@v6 installs uv, installs the matrix
+      # through it).  setup-uv installs uv, installs the matrix
       # Python via uv, and caches the global uv download cache keyed on
       # uv.lock so re-runs against unchanged deps are near-instant.
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -101,11 +97,11 @@ jobs:
             --cov-report=term-missing
 
       # always(): a failing test still leaves a coverage file worth merging.
-      # include-hidden-files: upload-artifact@v4 silently skips dotfiles
+      # include-hidden-files: upload-artifact (v4.4 onward) skips dotfiles
       # without it, and every coverage data file is a dotfile.
       - name: Upload coverage data
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-unit-py${{ matrix.python-version }}
           path: .coverage.unit-py${{ matrix.python-version }}
@@ -148,9 +144,9 @@ jobs:
           --health-retries 10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
@@ -170,7 +166,7 @@ jobs:
 
       - name: Upload coverage data
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-integration-pg${{ matrix.pg-version }}-py${{ matrix.python-version }}
           path: .coverage.integration-pg${{ matrix.pg-version }}-py${{ matrix.python-version }}
@@ -182,8 +178,9 @@ jobs:
   # Merges every unit and integration leg's data file into one report in the
   # job summary.  Report-only: no fail_under, and continue-on-error so a
   # failed combine (e.g. no leg reached pytest) cannot turn the run red — a
-  # red run on main would also stop bench using it as a baseline.  !cancelled() rather than success(): a failing test leg
-  # still produced coverage data, and the report is most useful exactly then.
+  # red run on main would also stop bench using it as a baseline.
+  # !cancelled() rather than success(): a failing test leg still produced
+  # coverage data, and the report is most useful exactly then.
   # Combining works because every job checks out to the same workspace path
   # and [tool.coverage.run] relative_files stores paths relative to it.
 
@@ -195,9 +192,9 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -206,7 +203,7 @@ jobs:
         run: uv sync --locked --extra dev
 
       - name: Download coverage data
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: coverage-*
           merge-multiple: true
@@ -221,7 +218,7 @@ jobs:
             echo "## Combined coverage (unit + integration)"
             echo ""
             echo "Legs included:"
-            for f in coverage-data/.coverage.*; do echo "- \`${f#coverage-data/.coverage.}\`"; done
+            for f in coverage-data/.coverage.*; do [ -e "$f" ] || continue; echo "- \`${f#coverage-data/.coverage.}\`"; done
             echo ""
           } >> $GITHUB_STEP_SUMMARY
           uv run coverage combine coverage-data
@@ -237,9 +234,9 @@ jobs:
     if: github.event_name != 'schedule'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -251,7 +248,7 @@ jobs:
         run: uvx --from hatch hatch build
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -268,9 +265,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -325,9 +322,9 @@ jobs:
           --health-retries 10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
@@ -402,7 +399,7 @@ jobs:
 
       - name: Upload benchmark JSON
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bench-results
           path: bench-result.json
