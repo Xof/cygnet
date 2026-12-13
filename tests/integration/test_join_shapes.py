@@ -194,3 +194,56 @@ class TestSchemaQualifiedReferenceNames:
             cygnet.SELECT(db).FROM(QNodeT).FOLLOW(QNodeT.parent_id).ORDER_BY(QNodeT.id)
         )
         assert rows == [(QNode(2, 1, "child"), JNode(1, None, "root"))]
+
+
+# A real second schema (not pg_temp): PG accepts two unaliased FROM items with
+# one reference name only when they are different relations.
+@dataclasses.dataclass
+@cygnet.table("js_audit.js_node")
+class AuditJNode:
+    id: Annotated[int, DBKey]
+    parent_id: int | None
+    label: str
+
+
+AuditJNodeT = cygnet.Table(AuditJNode)
+
+
+class TestForUpdateOfAmbiguousReferenceName:
+    """#117: FROM js_audit.js_node JOIN js_node ... FOR UPDATE OF js_node is
+    accepted by PostgreSQL (observed on 18.6), which silently locks only the
+    first FROM item of that name.  Cygnet rejects it before execution."""
+
+    @pytest.fixture(autouse=True)
+    async def audit_schema(self, db, conn):
+        await conn.execute("CREATE SCHEMA js_audit")
+        await conn.execute(
+            "CREATE TABLE js_audit.js_node (id INTEGER PRIMARY KEY, "
+            "parent_id INTEGER, label TEXT NOT NULL)"
+        )
+        await conn.execute("INSERT INTO js_audit.js_node VALUES (1, NULL, 'audit')")
+        yield
+        await conn.execute("DROP SCHEMA js_audit CASCADE")
+
+    async def test_ambiguous_of_rejected_client_side(self, db):
+        # Both sides schema-qualified so their column refs are unambiguous:
+        # without the check this runs and locks js_audit.js_node, not the
+        # pg_temp.js_node rows OF was given.
+        q = (
+            cygnet.SELECT(db, AuditJNodeT.label, QNodeT.label)
+            .FROM(AuditJNodeT)
+            .JOIN(QNodeT, ON=AuditJNodeT.id == QNodeT.id)
+            .FOR_UPDATE(of=QNodeT)
+        )
+        with pytest.raises(ValueError, match="matches 2 FROM/JOIN entries"):
+            await q
+
+    async def test_aliased_namesake_executes(self, db):
+        n = NodeT.AS("n")
+        rows = await (
+            cygnet.SELECT(db, AuditJNodeT.label, n.label)
+            .FROM(AuditJNodeT)
+            .JOIN(n, ON=AuditJNodeT.id == n.id)
+            .FOR_UPDATE(of=n)
+        )
+        assert rows == [("audit", "root")]

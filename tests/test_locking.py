@@ -280,3 +280,84 @@ class TestLockOfReferenceName:
         a = AuditNodeTable.AS("n")
         sql, _ = cygnet.SELECT(FakeDB()).FROM(a).FOR_SHARE(of=a).sql()
         assert sql.endswith("FROM audit.nodes AS n FOR SHARE OF n")
+
+
+# --- #117: OF is matched to FROM/JOIN by reference name, and must be unique --
+
+
+@dataclasses.dataclass
+@cygnet.table("nodes")
+class PlainNode:
+    id: Annotated[int, DBKey]
+
+
+PlainNodeTable = cygnet.Table(PlainNode)
+
+# Two names equal in their first 63 bytes: PG truncates both to one identifier.
+_LONG = "n" * 63
+
+
+@dataclasses.dataclass
+@cygnet.table(_LONG + "_a")
+class LongA:
+    id: Annotated[int, DBKey]
+
+
+@dataclasses.dataclass
+@cygnet.table(_LONG + "_b")
+class LongB:
+    id: Annotated[int, DBKey]
+
+
+class TestLockOfMatchesByReferenceName:
+    def test_unqualified_namesake_accepted_against_qualified_from(self):
+        # PG resolves OF by reference name alone, so OF nodes locks the one
+        # FROM item named "nodes", here audit.nodes.
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .FROM(AuditNodeTable)
+            .FOR_UPDATE(of=PlainNodeTable)
+            .sql()
+        )
+        assert sql == "SELECT audit.nodes.id FROM audit.nodes FOR UPDATE OF nodes"
+
+    def test_names_equal_past_63_bytes_match(self):
+        sql, _ = (
+            cygnet.SELECT(FakeDB(), cygnet.Table(LongA).id)
+            .FROM(cygnet.Table(LongA))
+            .FOR_UPDATE(of=cygnet.Table(LongB))
+            .sql()
+        )
+        assert sql.endswith(f"FOR UPDATE OF {_LONG}_b")
+
+    @pytest.mark.parametrize("target", [AuditNodeTable, PlainNodeTable])
+    def test_of_matching_two_entries_raises(self, target):
+        # audit.nodes and nodes both occupy "nodes"; PG would silently lock
+        # only the first of them.
+        with pytest.raises(ValueError, match=r"matches 2 FROM/JOIN entries.*AS\("):
+            (
+                cygnet.SELECT(FakeDB())
+                .FROM(AuditNodeTable)
+                .JOIN(PlainNodeTable, ON=AuditNodeTable.id == PlainNodeTable.id)
+                .FOR_UPDATE(of=target)
+                .sql()
+            )
+
+    def test_aliasing_one_entry_resolves_ambiguity(self):
+        n = PlainNodeTable.AS("n")
+        sql, _ = (
+            cygnet.SELECT(FakeDB(), AuditNodeTable.id)
+            .FROM(AuditNodeTable)
+            .JOIN(n, ON=AuditNodeTable.id == n.id)
+            .FOR_UPDATE(of=AuditNodeTable)
+            .sql()
+        )
+        assert sql.endswith(
+            "INNER JOIN nodes AS n ON audit.nodes.id = n.id FOR UPDATE OF nodes"
+        )
+
+    def test_alias_hides_table_name(self):
+        # FROM audit.nodes AS n occupies only "n"; PG rejects OF nodes.
+        a = AuditNodeTable.AS("n")
+        with pytest.raises(ValueError, match="not the FROM table or a joined table"):
+            cygnet.SELECT(FakeDB()).FROM(a).FOR_UPDATE(of=PlainNodeTable).sql()
