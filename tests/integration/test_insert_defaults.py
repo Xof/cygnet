@@ -6,7 +6,8 @@
 # bulk against a NOT NULL DEFAULT column, an AppKey INSERT with an omitted
 # DEFAULT under ON CONFLICT DO NOTHING (inserted vs. skipped), kwargs INSERT
 # leaving unnamed columns to their DEFAULT on an adapter without
-# column_defaults, and an expression in DO_UPDATE incrementing a counter.
+# column_defaults, an expression in DO_UPDATE incrementing a counter, and
+# DO UPDATE ... WHERE gating the update (#115).
 
 from __future__ import annotations
 
@@ -222,3 +223,71 @@ class TestAppKeyOmittedDefaultDoNothing:
         await db.execute("INSERT INTO gi_ak VALUES ('a', 'kept')", [])
         with pytest.raises(psycopg.errors.UniqueViolation):
             await cygnet.INSERT(db).INTO(GAKT).VALUES(GAK("a"))
+
+
+class TestDoUpdateWhere:
+    """#115: ON CONFLICT ... DO UPDATE ... WHERE runs on real PG, with the
+    WHERE params numbered after the SET params and before RETURNING."""
+
+    async def test_excluded_update_gated_by_where(self, db):
+        await db.execute("INSERT INTO gi_tk VALUES ('a', 5)", [])
+        for hits in (3, 9):
+            await (
+                cygnet.INSERT(db)
+                .INTO(GTKT)
+                .VALUES(GTK("a", hits))
+                .ON_CONFLICT(GTKT.id)
+                .DO_UPDATE_FROM_EXCLUDED(GTKT.hits)
+                .WHERE(GTKT.hits < cygnet.lit("EXCLUDED.hits"))
+            )
+            # Only a larger incoming value replaces the stored one.
+            expected = 5 if hits == 3 else 9
+            assert await _rows(db, "SELECT id, hits FROM gi_tk") == [("a", expected)]
+
+    async def test_bound_where_param_after_set_param(self, db):
+        for _ in range(4):
+            await (
+                cygnet.INSERT(db)
+                .INTO(GTKT)
+                .VALUES(GTK("a", 1))
+                .ON_CONFLICT(GTKT.id)
+                .DO_UPDATE(hits=GTKT.hits + 1)
+                .WHERE(GTKT.hits < 2)
+            )
+        assert await _rows(db, "SELECT id, hits FROM gi_tk") == [("a", 2)]
+
+    async def test_dbkey_where_false_skips_and_returns_none(self, db):
+        await db.execute("INSERT INTO gi_t2 VALUES (1, 'old', 'kept')", [])
+        obj = GT2(id=1, name="new")
+        result = await (
+            cygnet.INSERT(db)
+            .INTO(GT2T)
+            .VALUES(obj)
+            .ON_CONFLICT(GT2T.id)
+            .DO_UPDATE(name="new")
+            .WHERE(GT2T.status != "kept")
+        )
+        assert result is None
+        assert obj.status is None
+        assert await _rows(db, "SELECT id, name, status FROM gi_t2") == [
+            (1, "old", "kept")
+        ]
+
+    async def test_dbkey_where_true_updates_and_returns_pk(self, db):
+        await db.execute("INSERT INTO gi_t2 VALUES (1, 'old', 'open')", [])
+        obj = GT2(id=1, name="new")
+        result = await (
+            cygnet.INSERT(db)
+            .INTO(GT2T)
+            .VALUES(obj)
+            .ON_CONFLICT(GT2T.id)
+            .DO_UPDATE(name="new")
+            .WHERE(GT2T.status != "kept")
+        )
+        assert result == 1
+        # RETURNING reads the updated row, so the omitted DEFAULT column comes
+        # back as the stored value rather than the DEFAULT.
+        assert obj.status == "open"
+        assert await _rows(db, "SELECT id, name, status FROM gi_t2") == [
+            (1, "new", "open")
+        ]

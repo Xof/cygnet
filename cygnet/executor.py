@@ -897,6 +897,12 @@ class Executor:
                             rhs = f"${len(params)}"
                         set_parts.append(f"{quote_ident(f.column_name)} = {rhs}")
                 parts.append(f"DO UPDATE SET {', '.join(set_parts)}")
+            # DO UPDATE ... WHERE (#115).  Rendered after SET into the shared
+            # params list, so its $N follow the SET params and precede any
+            # RETURNING (ADR 0017).  Column proxies render as table.col,
+            # which PG reads as the existing (conflicting) row here.
+            if spec.update_where is not None:
+                parts.append(f"WHERE {self._render_where([spec.update_where], params)}")
         return " ".join(parts)
 
     def _render_insert_select(self, b: Any, meta: Any) -> tuple[str, list[Any]]:
