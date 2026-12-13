@@ -165,7 +165,7 @@ def django_app(parsed_dsn: Any) -> Any:
 
 
 @pytest.fixture(scope="session")
-def sa_engine(parsed_dsn: Any) -> Any:
+def sa_engine(loop: Any, parsed_dsn: Any) -> Any:
     """One async SA engine for the whole session.
 
     `pool_size=1, max_overflow=0` to mirror the single-connection setup
@@ -179,11 +179,12 @@ def sa_engine(parsed_dsn: Any) -> Any:
     sa_dsn = DSN.replace("postgresql://", "postgresql+psycopg://", 1)
     engine = create_async_engine(sa_dsn, pool_size=1, max_overflow=0)
     yield engine
-    # Engine teardown is async; fire it through an isolated event loop
-    # so we don't depend on session-scoped fixtures still being alive.
-    import asyncio
-
-    asyncio.new_event_loop().run_until_complete(engine.dispose())
+    # Engine teardown is async.  Dispose on the shared bench loop (the pool's
+    # connections live there, and requesting `loop` makes it outlive the
+    # engine).  A throwaway asyncio.new_event_loop() here was never closed and
+    # surfaced as "unclosed event loop" ResourceWarnings at interpreter exit,
+    # which the suite-wide filterwarnings turns into a failing exit status.
+    loop.run_until_complete(engine.dispose())
 
 
 @pytest.fixture
@@ -218,7 +219,7 @@ def cygnet_asyncpg_db(populated_db: Any, ag_conn: Any) -> Any:
 
 
 @pytest.fixture(scope="session")
-def sa_engine_asyncpg(parsed_dsn: Any) -> Any:
+def sa_engine_asyncpg(loop: Any, parsed_dsn: Any) -> Any:
     """SQLAlchemy async engine on the asyncpg driver (vs sa_engine's psycopg).
 
     pool_size=1, max_overflow=0 mirrors sa_engine's single-connection clamp so
@@ -231,9 +232,8 @@ def sa_engine_asyncpg(parsed_dsn: Any) -> Any:
     sa_dsn = DSN.replace("postgresql://", "postgresql+asyncpg://", 1)
     engine = create_async_engine(sa_dsn, pool_size=1, max_overflow=0)
     yield engine
-    import asyncio
-
-    asyncio.new_event_loop().run_until_complete(engine.dispose())
+    # Same teardown rationale as sa_engine: dispose on the shared bench loop.
+    loop.run_until_complete(engine.dispose())
 
 
 @pytest.fixture
