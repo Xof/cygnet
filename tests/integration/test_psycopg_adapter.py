@@ -210,3 +210,15 @@ class TestStreamEarlyExitInTransaction:
         assert db._in_transaction is False
         assert conn.info.transaction_status == TransactionStatus.IDLE
         assert await db.execute("SELECT a FROM pa_nums") == []
+
+    @pytest.mark.parametrize("sql", ["END", "commit work;", "COMMIT AND NO CHAIN"])
+    async def test_commit_spelling_variant_of_aborted_transaction_raises(
+        self, db, conn, sql
+    ):
+        # #95(b): every commit spelling, not just the bare word, is checked.
+        await db.execute("BEGIN")
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            await db.execute("SELECT 1/0")
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction):
+            await db.execute(sql)
+        assert conn.info.transaction_status == TransactionStatus.IDLE

@@ -47,6 +47,8 @@ except ImportError as e:  # pragma: no cover — exercised via install matrix
 
 from psycopg.pq import TransactionStatus
 
+from cygnet._commit import COMMIT_ROLLED_BACK_MESSAGE, is_commit_statement
+
 # Unique names for the per-stream savepoints; a process-wide counter is
 # enough because savepoint names only need to be distinct within one
 # server transaction.
@@ -113,12 +115,9 @@ class PsycopgDB:
             # back and reporting the tag ROLLBACK, without an error (#61).
             # Raising here turns that silent loss of every write in the
             # block into a failure the caller of cygnet.transaction sees.
-            if cur.statusmessage == "ROLLBACK" and sql.strip().upper() == "COMMIT":
-                raise psycopg.errors.InFailedSqlTransaction(
-                    "COMMIT performed a ROLLBACK: the transaction had already "
-                    "been aborted by an earlier error, so none of its "
-                    "changes were committed"
-                )
+            # Every commit spelling (END, COMMIT WORK, ...) is checked (#95).
+            if cur.statusmessage == "ROLLBACK" and is_commit_statement(sql):
+                raise psycopg.errors.InFailedSqlTransaction(COMMIT_ROLLED_BACK_MESSAGE)
             # cur.description is None when the statement didn't return
             # rows (INSERT without RETURNING, UPDATE, DELETE, DDL) —
             # this is the deterministic DB-API contract test for "no
