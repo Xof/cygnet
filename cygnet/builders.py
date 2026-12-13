@@ -33,7 +33,7 @@ from dataclasses import dataclass, field, replace
 # because cygnet.predicate.Literal (the SQL-literal renderable) shadows the
 # name otherwise.  Both genuinely belong in this file, so the alias is the
 # clean separation.
-from typing import Any
+from typing import Any, NoReturn
 from typing import Literal as TypeLiteral
 
 from .cte import CTE, Lateral, RecursiveCTE
@@ -210,10 +210,10 @@ class _Builder:
         # rejects it if mixed with real predicates.
         self._predicates: list[SQLRenderable | _All] = []
 
-    # Each subclass shadows WHERE() to refine the return type (SelectBuilder,
-    # InsertBuilder, UpdateBuilder, DeleteBuilder) so chained calls preserve
-    # the concrete builder's type for IDE autocomplete and mypy.  The body
-    # is identical across overrides; only the annotation differs.
+    # SelectBuilder, UpdateBuilder and DeleteBuilder override WHERE() to
+    # refine the return type so chained calls preserve the concrete builder
+    # for IDE autocomplete and mypy.  InsertBuilder also overrides it, but
+    # to reject the call: INSERT has no WHERE clause.
     def WHERE(self, predicate: SQLRenderable | _All) -> _Builder:
         # Multiple WHERE() calls are ANDed together in executor._render_where.
         # This is intentional: it lets callers conditionally chain filters
@@ -844,6 +844,17 @@ class InsertBuilder(_Builder):
         # no value source at all is a mistake to raise on (#58), and
         # _obj/_kwargs alone cannot tell those two apart.
         self._values_set = False
+
+    # Overrides _Builder.WHERE to reject the call.  Without this, WHERE
+    # would be accepted into _predicates and silently dropped at render time,
+    # because INSERT has no WHERE clause.  Row filtering on the source goes
+    # through INSERT … SELECT … WHERE.
+    def WHERE(self, predicate: SQLRenderable | _All) -> NoReturn:
+        raise TypeError(
+            "INSERT has no WHERE clause; to insert only selected rows, "
+            "build the source with SELECT(...).WHERE(...) and pass it to "
+            ".SELECT(src)"
+        )
 
     def INTO(self, table: TableProxy[Any]) -> InsertBuilder:
         """Set the INSERT target table.
