@@ -779,7 +779,7 @@ class Executor:
         # ON CONFLICT clause emits between VALUES and RETURNING.  The
         # action's own params (DO UPDATE SET kwarg values) are appended
         # after VALUES's params, keeping $N numbering monotonic.
-        if b._on_conflict is not None and b._on_conflict.action is not None:
+        if b._on_conflict is not None:
             sql += " " + self._render_on_conflict(b, meta, params)
 
         # RETURNING: PK if DBKey, plus any columns we omitted in favour of
@@ -1127,7 +1127,7 @@ class Executor:
                 # ON CONFLICT DO NOTHING, an empty RETURNING is the
                 # *normal* outcome of a skipped conflict, so we let
                 # None bubble up rather than raising.
-                if b._on_conflict is not None and b._on_conflict.action is not None:
+                if b._on_conflict is not None:
                     return None
                 raise RuntimeError(
                     f"INSERT...RETURNING produced no row for "
@@ -1160,7 +1160,7 @@ class Executor:
                 # case the obj's defaulted fields remain None, matching
                 # what the DB would have done).  Anything else is a
                 # driver bug.
-                if b._on_conflict is not None and b._on_conflict.action is not None:
+                if b._on_conflict is not None:
                     return None
                 raise RuntimeError(
                     f"INSERT...RETURNING produced no row for "

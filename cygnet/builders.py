@@ -50,6 +50,11 @@ from .proxy import ColumnProxy, TableProxy
 # below already covers it.
 TableSource = TableProxy[Any] | CTE | RecursiveCTE
 
+# Default for VALUES' positional object.  Distinguishes an omitted object
+# (VALUES() means DEFAULT VALUES) from an explicit None (a caller mistake,
+# rejected), which a plain `obj=None` default cannot do.
+_NO_OBJECT: Any = object()
+
 
 def _reject_aliased_dml(table: Any, verb: str) -> None:
     """Refuse aliased TableProxies in DML target position.
@@ -869,13 +874,23 @@ class InsertBuilder(_Builder):
         self._table = table
         return self
 
-    def VALUES(self, obj: Any = None, **kwargs: Any) -> InsertBuilder:
+    def VALUES(self, obj: Any = _NO_OBJECT, **kwargs: Any) -> InsertBuilder:
+        # An explicit None is a None object passed by mistake (e.g. a lookup
+        # that found nothing).  Treating it as the argument-less VALUES()
+        # would silently insert an all-default row, so it is rejected; only
+        # an omitted obj means DEFAULT VALUES.
+        if obj is None:
+            raise TypeError(
+                "VALUES(None) is not a value source; pass an object or "
+                "column kwargs, or call VALUES() with no arguments for an "
+                "all-default row"
+            )
         # Either an object or kwargs, not both.  The previous behavior
         # (obj wins, kwargs silently dropped) made calls like
         # VALUES(account, status="override") look like an override pattern
         # while quietly inserting the object's status.  Forcing the caller
         # to pick one keeps intent unambiguous.
-        if obj is not None and kwargs:
+        if obj is not _NO_OBJECT and kwargs:
             raise ValueError("VALUES accepts either an object or kwargs, not both")
         if self._bulk_objs is not None:
             raise ValueError("INSERT cannot combine VALUES with BULK_VALUES")
@@ -885,7 +900,7 @@ class InsertBuilder(_Builder):
         # _select_source first) silently dropped the VALUES object.
         if self._select_source is not None:
             raise ValueError("INSERT cannot combine VALUES with SELECT")
-        self._obj = obj
+        self._obj = None if obj is _NO_OBJECT else obj
         self._kwargs = kwargs
         self._values_set = True
         return self
