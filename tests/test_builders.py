@@ -1859,6 +1859,18 @@ class TestResidualBuilderErrors:
         with pytest.raises(ValueError, match="cannot combine BULK_VALUES with SELECT"):
             b.BULK_VALUES([Account(id=None, name="a", email="a@x")])
 
+    def test_insert_where_raises(self):
+        # #91: WHERE on INSERT was inherited from _Builder and silently
+        # dropped at render time.  It must fail loudly at the call site.
+        db = FakeDB()
+        b = (
+            cygnet.INSERT(db)
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="a", email="a@x"))
+        )
+        with pytest.raises(TypeError, match="INSERT has no WHERE"):
+            b.WHERE(AccountTable.id == 1)
+
     def test_delete_returning_without_columns_raises(self):
         db = FakeDB()
         with pytest.raises(ValueError, match="RETURNING requires at least one column"):
