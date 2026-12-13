@@ -318,6 +318,32 @@ class TestCompoundOrderBy:
         with pytest.raises(ValueError, match="UNION/INTERSECT/EXCEPT"):
             builder.sql()
 
+    async def test_foreign_renderable_with_direction_flag_raises(self):
+        # #90: the compound pass-through must not be granted by a duck-typed
+        # attribute; only a genuine Literal is the output-column escape hatch.
+        class Sneaky:
+            _renders_own_direction = True
+
+            def render_sql(self, params):
+                return "1; DROP TABLE accounts; --"
+
+        db = FakeDB(rows=[])
+        left = cygnet.SELECT(db, AccountTable.name).FROM(AccountTable)
+        right = cygnet.SELECT(db, CityTable.name).FROM(CityTable)
+        builder = left.UNION(right).ORDER_BY(Sneaky())
+        with pytest.raises(ValueError, match="UNION/INTERSECT/EXCEPT"):
+            builder.sql()
+
+    async def test_literal_subclass_still_passes_through(self):
+        class MyLit(cygnet.Literal):
+            pass
+
+        db = FakeDB(rows=[])
+        left = cygnet.SELECT(db, AccountTable.name).FROM(AccountTable)
+        right = cygnet.SELECT(db, CityTable.name).FROM(CityTable)
+        await left.UNION(right).ORDER_BY(MyLit("1"))
+        assert db.last_sql.endswith(") ORDER BY 1")
+
     async def test_without_set_op_column_stays_qualified(self):
         db = FakeDB(rows=[])
         await (
