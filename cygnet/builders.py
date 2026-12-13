@@ -302,8 +302,17 @@ class _Builder:
         # Multiple WHERE() calls are ANDed together in executor._render_where.
         # This is intentional: it lets callers conditionally chain filters
         # without manually building compound predicates.
-        self._predicates.append(predicate)
+        self._append_predicate(predicate)
         return self
+
+    def _append_predicate(self, predicate: SQLRenderable | _All) -> None:
+        # Shared by every WHERE override.  The executor renders each entry
+        # directly, so a plain value is refused here (#94) rather than
+        # failing at render time; cygnet.all is the one non-renderable entry
+        # allowed, and the executor rules on how it combines.
+        if not isinstance(predicate, _All):
+            _require_renderable(predicate, "WHERE", ordinal=False)
+        self._predicates.append(predicate)
 
 
 class SelectBuilder(_Builder):
@@ -316,6 +325,10 @@ class SelectBuilder(_Builder):
         # meta.fields regardless of PG's physical column order, which the
         # _map_select / _row_to_obj mapping depends on.  Non-empty columns
         # mean the caller wants raw tuples, with no object hydration.
+        # Each entry renders directly, so a plain value is refused here
+        # (#94); a constant column is spelled cygnet.lit(...).
+        for c in columns:
+            _require_renderable(c, "SELECT", ordinal=False)
         self._columns: tuple[SQLRenderable, ...] = columns
         self._table: TableSource | None = None
         # _joins is (kind, table, on) tuples where kind is one of
@@ -376,7 +389,7 @@ class SelectBuilder(_Builder):
 
     # Override to return SelectBuilder (not _Builder) for fluent chaining.
     def WHERE(self, predicate: SQLRenderable | _All) -> SelectBuilder:
-        self._predicates.append(predicate)
+        self._append_predicate(predicate)
         return self
 
     def FROM(self, table: TableSource) -> SelectBuilder:
@@ -719,6 +732,7 @@ class SelectBuilder(_Builder):
                 "HAVING does not accept cygnet.all — HAVING is for "
                 "aggregate-group filters, not 'all groups'"
             )
+        _require_renderable(predicate, "HAVING", ordinal=False)
         self._having.append(predicate)
         return self
 
@@ -747,6 +761,10 @@ class SelectBuilder(_Builder):
             raise ValueError("DISTINCT_ON requires at least one column")
         if self._distinct:
             raise ValueError("DISTINCT and DISTINCT_ON are mutually exclusive")
+        # PG resolves DISTINCT ON entries as it does ORDER BY ones, so a
+        # bound $N would be a constant key (#94); the ordinal hint applies.
+        for c in columns:
+            _require_renderable(c, "DISTINCT_ON")
         self._distinct_on = columns
         return self
 
@@ -1231,7 +1249,7 @@ class UpdateBuilder(_Builder):
         return self
 
     def WHERE(self, predicate: SQLRenderable | _All) -> UpdateBuilder:
-        self._predicates.append(predicate)
+        self._append_predicate(predicate)
         return self
 
     def SET(
@@ -1340,7 +1358,7 @@ class DeleteBuilder(_Builder):
         return self
 
     def WHERE(self, predicate: SQLRenderable | _All) -> DeleteBuilder:
-        self._predicates.append(predicate)
+        self._append_predicate(predicate)
         return self
 
     def RETURNING(self, *columns: SQLRenderable) -> DeleteBuilder:  # noqa: N802

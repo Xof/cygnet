@@ -276,9 +276,34 @@ class TestPlainValueOperands:
         assert params == [True]
 
     def test_suffix_with_plain_value_binds(self):
+        # A suffix operator that implies its operand's type still binds a
+        # plain value: PG resolves `$1 IS TRUE` as boolean.
         params: list = []
-        assert cygnet.ops(1, "IS NULL").render_sql(params) == "$1 IS NULL"
-        assert params == [1]
+        assert cygnet.ops(True, "IS TRUE").render_sql(params) == "$1 IS TRUE"
+        assert params == [True]
+
+    @pytest.mark.parametrize(
+        "build",
+        [
+            lambda: cygnet.is_null(1),
+            lambda: cygnet.is_not_null("x"),
+            lambda: cygnet.ops(1, "IS NULL"),
+            lambda: cygnet.ops(1, "  is   not  null "),
+            lambda: cygnet.ops(1, "ISNULL"),
+            lambda: cygnet.ops(1, "notnull"),
+        ],
+    )
+    def test_null_test_on_plain_value_raises(self, build):
+        # #94(f): `$1 IS NULL` gives PG no type for $1, so it fails with
+        # IndeterminateDatatype; refuse it when the expression is built.
+        with pytest.raises(TypeError, match="IS NULL"):
+            build()
+
+    def test_null_test_on_renderable_still_works(self):
+        params: list = []
+        assert cygnet.is_null(cygnet.lit("NULL::int")).render_sql(params) == (
+            "NULL::int IS NULL"
+        )
 
     def test_over_partition_by_plain_value_raises(self):
         with pytest.raises(TypeError, match="partition_by"):
@@ -325,6 +350,51 @@ class TestPlainValueOperands:
             cygnet.SELECT(FakeDB(), AccountTable.name).FROM(AccountTable).GROUP_BY(
                 "name"
             )
+
+    # #94(d): the same call-time check on every other position that renders
+    # its argument directly; before it, these failed at render time with
+    # AttributeError: 'int' object has no attribute 'render_sql'.
+    def test_select_list_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="SELECT"):
+            cygnet.SELECT(FakeDB(), AccountTable.name, 1)
+
+    def test_select_where_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="WHERE"):
+            cygnet.SELECT(FakeDB()).FROM(AccountTable).WHERE(1)  # type: ignore[arg-type]
+
+    def test_update_where_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="WHERE"):
+            cygnet.UPDATE(FakeDB()).SET(AccountTable, name="x").WHERE(True)  # type: ignore[arg-type]
+
+    def test_delete_where_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="WHERE"):
+            cygnet.DELETE(FakeDB()).FROM(AccountTable).WHERE(None)  # type: ignore[arg-type]
+
+    def test_where_all_sentinel_still_accepted(self):
+        from tests.conftest import FakeDB
+
+        b = cygnet.DELETE(FakeDB()).FROM(AccountTable).WHERE(cygnet.all)
+        assert b.sql()[0] == "DELETE FROM accounts"
+
+    def test_having_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="HAVING"):
+            cygnet.SELECT(FakeDB(), AccountTable.name).FROM(AccountTable).HAVING(1)  # type: ignore[arg-type]
+
+    def test_distinct_on_plain_value_raises(self):
+        from tests.conftest import FakeDB
+
+        with pytest.raises(TypeError, match="DISTINCT_ON"):
+            cygnet.SELECT(FakeDB()).FROM(AccountTable).DISTINCT_ON(1)  # type: ignore[arg-type]
 
 
 class TestLogicalConnectivesOnNonPredicates:
