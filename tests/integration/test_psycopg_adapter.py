@@ -35,8 +35,8 @@ class PNum:
     a: int = 0
 
 
-# "pct%" is quoted on render; cost$1 matches the bare-identifier pattern and
-# is emitted unquoted, so its "$1" sits in the SQL text as-is.
+# Both names fail the bare-identifier pattern, so both render quoted ("pct%",
+# "cost$1"); the "$1" still sits in the SQL text as-is, inside the quotes.
 @cygnet.table("pa_odd")
 @dataclasses.dataclass
 class POdd:
@@ -199,6 +199,8 @@ class TestStreamEarlyExitInTransaction:
         assert conn.info.transaction_status == TransactionStatus.IDLE
         assert await db.execute("SELECT 1") == [(1,)]
 
+
+class TestCommitOfAbortedTransaction:
     async def test_commit_of_aborted_transaction_raises(self, db, conn):
         """A caught SQL error leaves the transaction aborted; its COMMIT is
         executed by PG as ROLLBACK and must not look like success."""
