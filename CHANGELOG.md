@@ -1,6 +1,6 @@
 # Cygnet Change Log
 
-## Unreleased
+## Release 1.3, 2026-12-12: "First moult"
 
 ## New Features:
 
