@@ -15,7 +15,7 @@ import pytest
 import pytest_asyncio
 
 import cygnet
-from cygnet.annotations import AppKey, DBKey
+from cygnet.annotations import AppKey, Column, DBKey
 
 asyncpg = pytest.importorskip("asyncpg")
 from cygnet.asyncpg_db import AsyncpgDB  # noqa: E402
@@ -62,9 +62,21 @@ class Part:
     name: str
 
 
+# Both names are double-quoted on render ("pct%", "cost$1"), but the "%" and
+# "$1" still sit in the SQL text.  A placeholder-rewriting adapter would
+# corrupt either; asyncpg sends the text through unchanged.
+@dataclasses.dataclass
+@cygnet.table("apg_odd")
+class Odd:
+    id: Annotated[int | None, DBKey] = None
+    pct: Annotated[int, Column("pct%")] = 0
+    cost: Annotated[int, Column("cost$1")] = 0
+
+
 CodeTable = cygnet.Table(Code)
 MakerTable = cygnet.Table(Maker)
 PartTable = cygnet.Table(Part)
+OddTable = cygnet.Table(Odd)
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -89,6 +101,9 @@ async def db():
     await conn.execute(
         "CREATE TEMP TABLE apg_parts (id SERIAL PRIMARY KEY, "
         "maker_id INT REFERENCES apg_makers(id), name TEXT NOT NULL)"
+    )
+    await conn.execute(
+        'CREATE TEMP TABLE apg_odd (id SERIAL PRIMARY KEY, "pct%" INT, "cost$1" INT)'
     )
     yield AsyncpgDB(conn)
     await conn.close()
@@ -163,6 +178,14 @@ class TestAsyncpgAdapter:
         assert [m and m.name for m in makers] == ["Acme", "Globex", "Acme", None]
         # A shared FK value is fetched once and re-associated.
         assert makers[0] is makers[2]
+
+    async def test_identifiers_containing_percent_and_dollar(self, db):
+        obj = Odd(pct=5, cost=7)
+        await cygnet.create(db, obj)
+        assert obj.id is not None
+        await cygnet.UPDATE(db).SET(OddTable, cost=8).WHERE(OddTable.id == obj.id)
+        found = await cygnet.get(db, OddTable, id=obj.id)
+        assert found == Odd(id=obj.id, pct=5, cost=8)
 
     async def test_commit_of_aborted_transaction_raises(self, db):
         # #95(a): a caught SQL error leaves the transaction aborted; PG runs

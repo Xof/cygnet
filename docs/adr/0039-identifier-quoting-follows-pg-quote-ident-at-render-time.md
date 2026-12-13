@@ -36,3 +36,10 @@ Column and table names were interpolated into SQL verbatim (#56). A reserved-wor
 - Quoting makes a name case-sensitive as written: `Column("MixedCase")` matches only a column created as `"MixedCase"`, and a mixed-case Python attribute used as the default column name no longer folds to lowercase.
 - Models that pre-quoted names now raise at definition time and must pass the bare name.
 - Residual unquoted positions: CTE and LATERAL names (emitted as given in WITH, FROM, JOIN and as column qualifiers), `.AS()` aliases (emitted verbatim; FOLLOW's auto-generated alias is quoted by FOLLOW itself, and a caller who needs a quoted alias passes it quoted), and `ON CONSTRAINT` names. A CTE or alias name that needs quoting is not supported.
+
+## Addendum (2026-12-12)
+
+Two residual gaps in the identifier policy, found during the #92 review, are accepted rather than fixed:
+
+- **CTE and LATERAL names are compared raw, table names quoted.** `CTE._sql_name` is the raw, unquoted name, whereas `TableProxy._sql_name` is the quoted table name. In-query checks that compare names across the two kinds of source (the executor's FOR UPDATE OF scope check on `_sql_name`, and `builders._reference_name`, which quotes a table's bare name but returns a CTE's raw one) therefore agree only for CTE names that need no quoting. This follows from the unquoted-CTE-name residual above: a CTE name that needs quoting is unsupported.
+- **A partially quoted column name is accepted.** The pre-quoted rejection tests both ends, so `Column('"order')` (one quote only) passes the check and renders as `"""order"`, a column literally named `"order`. It is a legal PostgreSQL identifier, so this is left as-is rather than rejecting a name that can exist.

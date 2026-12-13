@@ -860,10 +860,13 @@ class SelectBuilder(_Builder):
         Early exit (S32, #61): this is an async generator holding the
         connection.  If you `break` out of the loop before exhausting it,
         wrap the loop in `contextlib.aclosing(...)` so the adapter's
-        cleanup runs before your next statement.  A bare `break` leaves
-        that cleanup to garbage collection, which can run it late; if that
-        late cleanup aborts an enclosing transaction, PsycopgDB raises at
-        COMMIT rather than losing the transaction's writes silently.
+        cleanup runs before your next statement.  Inside a transaction this
+        is required, not advice: a bare `break` leaves cleanup to garbage
+        collection, which can run it late, surface "Task exception was
+        never retrieved", or leave the connection locked.  If that late
+        cleanup aborts an enclosing transaction, PsycopgDB raises at COMMIT
+        rather than losing the transaction's writes silently.  Exhausting
+        the stream also runs the cleanup.
         """
         return Executor(self._db).stream_select(self)
 
