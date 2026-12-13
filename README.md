@@ -929,13 +929,14 @@ single-row mode), which needs no transaction; streaming inside
 
 Inside a transaction, wrap the loop in `contextlib.aclosing(...)` (or
 exhaust the stream) — this is required, not advice. A bare `break` leaves
-cleanup to garbage collection, which can run it late, surface "Task
-exception was never retrieved", or leave the connection locked. Stopping
-early cancels the query; inside a transaction, `PsycopgDB` runs the stream
-under a savepoint and, if that cancel aborted the transaction, rolls back to
-it on early exit, so the rest of the transaction survives. If a late cleanup
-does abort the enclosing transaction, `PsycopgDB` raises at `COMMIT`
-instead of letting PostgreSQL silently turn it into a `ROLLBACK`.
+cleanup to garbage collection, which runs it in a separate task: your next
+statement waits for it (see below), but an error there surfaces only as
+"Task exception was never retrieved". Stopping early cancels the query;
+inside a transaction, `PsycopgDB` runs the stream under a savepoint and, if
+that cancel aborted the transaction, rolls back to it on early exit, so the
+rest of the transaction survives. If the enclosing transaction ends up
+aborted anyway, `PsycopgDB` raises at `COMMIT` instead of letting
+PostgreSQL silently turn it into a `ROLLBACK`.
 Outside a transaction a bare `break` is less harmful but still defers
 cleanup, so prefer `aclosing` there too.
 
@@ -1336,6 +1337,10 @@ just test-integration  # integration tests against CYGNET_TEST_DSN (env or .env)
 just test-all        # full suite; starts Docker PostgreSQL (see below)
 just pg-psql         # open psql against the test container
 ```
+
+The pytest configuration turns `ResourceWarning` and unraisable-exception
+warnings into errors, so a test (or bench fixture) that leaks an event loop,
+socket or connection fails rather than printing a warning.
 
 `just test-all` starts its own Docker PostgreSQL and exports its own
 `CYGNET_TEST_DSN`, ignoring any `.env`. To run the integration tests against

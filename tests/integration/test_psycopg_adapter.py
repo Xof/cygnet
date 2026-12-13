@@ -155,9 +155,9 @@ class TestStreamEarlyExitInTransaction:
         assert await db.execute("SELECT a FROM pa_nums") == [(2000,)]
 
     async def test_bare_break_then_write_keeps_the_write(self, own_db):
-        """Without aclosing, the stream's cleanup runs late, from the GC
-        finalizer, after the caller's next write; it must not roll that
-        write back."""
+        """Without aclosing, the stream's cleanup is left to the GC
+        finalizer; the caller's next write waits for it (#112) and must
+        survive it, not be rolled back."""
         async with cygnet.transaction(own_db) as tx:
             await cygnet.create(tx, PNum(a=1))
             async for _ in cygnet.SELECT(tx).FROM(NT).stream():
@@ -166,8 +166,9 @@ class TestStreamEarlyExitInTransaction:
         assert sorted(await own_db.execute("SELECT a FROM pa_nums")) == [(1,), (2,)]
 
     async def test_bare_break_before_commit_is_clean(self, own_db):
-        """A late cleanup that runs after COMMIT finds its savepoint gone
-        with the transaction; that must neither fail nor log an error."""
+        """Without aclosing, the COMMIT waits for the GC-driven cleanup
+        (#112), which releases the stream's savepoint first; neither may
+        fail or log an error."""
         errors: list[dict[str, object]] = []
         loop = asyncio.get_running_loop()
         previous = loop.get_exception_handler()

@@ -294,7 +294,10 @@ detail.
   lands as stacks of small PRs and per-PR runs were tested against code the next
   merge was about to supersede, so no check gates a merge and the local `just check`
   is the pre-push gate;
-  cross-ORM comparison exists so "fast" has a referent.
+  cross-ORM comparison exists so "fast" has a referent. `ResourceWarning` and
+  unraisable-exception warnings fail the run (ADR 0041): for an async library whose
+  adapters own loops, sockets and generators, a leak in a test is plausibly a leak in
+  the code, and as warnings they had been scrolling past unnoticed.
 
 Decisions consciously *deferred* (not bugs — ADR "Trade-offs explicitly deferred"):
 per-field IDE autocomplete on `T.col` (needs a mypy plugin; `python -m cygnet.stubs`
@@ -433,6 +436,24 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   column), `follow()` and the auto-generated `FOLLOW` ON-condition can assume a single
   PK attribute; FK-to-non-PK-column and composite FKs are out of scope by construction,
   not omission.
+- **An open stream owns the connection, and `PsycopgDB` waits for it.** psycopg's
+  `cursor.stream()` holds the connection lock until the generator is closed, so a
+  statement issued meanwhile used to block forever (#112). Two very different callers
+  hit that: one who abandoned the stream with a bare `break`, whose generator the GC
+  finalizer closes a moment later in another task, and one who still holds an
+  un-exhausted generator that nothing will ever close. Raising at once would have
+  failed the first caller's correct-if-discouraged program at random; waiting forever
+  left the second hanging. So `PsycopgDB` waits, bounded by `stream_wait_timeout`
+  (5 s by default, `None` to wait forever), then raises `RuntimeError` naming
+  `aclosing()` (ADR 0040). The same wait fixes an ordering problem: the bare-`break`
+  cleanup (savepoint release or rollback) now runs before the caller's next statement,
+  where before it could land after it. The savepoint rollback still happens only when
+  the transaction is actually aborted, so whatever did succeed is kept, and it now
+  also applies when a cancellation or `KeyboardInterrupt` arrives mid-fetch, not only
+  to an early exit (ADR 0016 addendum). Two consequences: a stream deliberately handed to another task
+  to drain while this one keeps issuing statements needs a larger timeout or `None`;
+  and statements sent through psycopg directly, bypassing the adapter, get none of
+  this.
 - **The asyncpg adapter is a deliberate first cut.** It implements only the two
   required protocol methods. No `stream`, so `AsyncpgDB` can't back
   `SelectBuilder.stream()`. No `column_defaults`, which has a concrete consequence: a

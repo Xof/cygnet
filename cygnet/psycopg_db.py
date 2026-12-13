@@ -246,12 +246,16 @@ class PsycopgDB:
         psycopg's cancel hit: an early exit (GeneratorExit), a task
         cancellation or KeyboardInterrupt delivered mid-fetch (#112), or any
         other non-psycopg exception.  The enclosing transaction then stays
-        usable.  Rolling back only on an aborted transaction matters because
-        after a bare ``break`` this cleanup runs late, from the GC
-        finalizer, and the caller's next statement may already have run
-        inside the savepoint; rolling back unconditionally would silently
-        discard that write.  A SQL error raised by the stream itself leaves
-        the transaction aborted, as the same error from execute() would.
+        usable.  Rolling back only on an aborted transaction keeps whatever
+        did succeed: a streamed statement that completed before the early
+        exit (a data-modifying one, say) keeps its effect, and a statement
+        issued on the connection without going through this adapter, which
+        does not wait for open streams, may already have run inside the
+        savepoint.  (After a bare ``break`` this cleanup runs from the GC
+        finalizer, but the caller's next statement on this adapter waits for
+        it, so it runs first; see _wait_for_open_streams.)  A SQL error
+        raised by the stream itself leaves the transaction aborted, as the
+        same error from execute() would.
         """
         status = self._conn.info.transaction_status
         try:
@@ -264,9 +268,11 @@ class PsycopgDB:
             elif status == TransactionStatus.INTRANS:
                 await self.execute(f"RELEASE SAVEPOINT {savepoint}")
         except psycopg.Error as savepoint_err:
-            # A late cleanup can run after the caller's COMMIT or ROLLBACK
-            # ended the transaction, which took the savepoint with it;
-            # there is nothing left to close.
+            # A late cleanup can still run after the transaction ended, when
+            # the COMMIT or ROLLBACK did not go through this adapter (a
+            # transaction driven with psycopg's own API, say) and so did not
+            # wait for the stream; the savepoint went with the transaction
+            # and there is nothing left to close.
             if self._conn.info.transaction_status == TransactionStatus.IDLE:
                 return
             raise savepoint_err from exc

@@ -27,3 +27,15 @@ The same change fixed three adapter behaviours:
 - Constructing `PsycopgDB` on a connection that is not in autocommit mode emits a `RuntimeWarning`, not an error.
 
 `AsyncpgDB` was always native `$N` and is unaffected.
+
+## Addendum (2026-12-12)
+
+The stream-savepoint rule in the first bullet above is broader since #112. When
+a stream ends abnormally and leaves the transaction aborted, `PsycopgDB` rolls
+back to the stream's savepoint for any exception that is not a `psycopg.Error`:
+an early exit (`GeneratorExit`), a task cancellation or `KeyboardInterrupt`
+delivered mid-fetch, or anything else raised while psycopg's cancel hit. The
+enclosing transaction stays usable. A SQL error raised by the streamed
+statement itself still leaves the transaction aborted, as from `execute()`.
+After a bare `break`, the cleanup now runs before the caller's next statement
+on the same adapter, because that statement waits for open streams (ADR 0040).
