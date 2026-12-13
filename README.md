@@ -939,6 +939,20 @@ instead of letting PostgreSQL silently turn it into a `ROLLBACK`.
 Outside a transaction a bare `break` is less harmful but still defers
 cleanup, so prefer `aclosing` there too.
 
+Cancelling the task that is iterating a stream (or a `KeyboardInterrupt`)
+also cancels the query; inside a transaction `PsycopgDB` rolls back to the
+stream's savepoint, so the enclosing transaction stays usable. A SQL error
+raised by the streamed statement itself still aborts the transaction, as it
+would from `execute()`.
+
+While a stream is open it holds the connection. Another statement on the
+same `PsycopgDB` waits up to `stream_wait_timeout` seconds (a
+`PsycopgDB(conn, stream_wait_timeout=...)` argument; default 5, `None` to
+wait indefinitely) for the stream to close, then raises `RuntimeError`
+instead of hanging. The wait covers a bare `break`, whose cleanup runs
+shortly afterwards; a stream you still hold a reference to must be closed
+with `aclosing` or exhausted.
+
 ### Window functions
 
 ```python

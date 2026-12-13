@@ -5,12 +5,14 @@
 # They pin what the adapter sends and how it reacts to the cursor state:
 # $N SQL passed through untouched (#65.1/#65.2), execute_one on a statement
 # without a result set (#65.3), the autocommit warning (#65.4), the
-# COMMIT-reported-as-ROLLBACK check and the per-stream savepoint (#61).
+# COMMIT-reported-as-ROLLBACK check, the per-stream savepoint (#61), and
+# the open-stream wait/timeout plus cancel handling (#112).
 # tests/integration/test_psycopg_adapter.py checks the same behaviour
 # against a real PostgreSQL.
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -42,7 +44,7 @@ class FakeConn:
         self.log: list[tuple[str, Any]] = []
         self.results: dict[str, tuple[Any, list[tuple[Any, ...]], str]] = {}
         self.stream_rows: list[tuple[Any, ...]] = []
-        self.stream_error: Exception | None = None
+        self.stream_error: BaseException | None = None
         self.stream_closed = False
         # Transaction status psycopg's stream cleanup leaves behind (e.g.
         # INERROR when its cancel aborted the transaction); None = unchanged.
@@ -106,8 +108,8 @@ def fake_raw_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(psycopg_db, "AsyncRawCursor", FakeCursor, raising=False)
 
 
-def _db(conn: FakeConn) -> PsycopgDB:
-    return PsycopgDB(conn)  # type: ignore[arg-type]
+def _db(conn: FakeConn, **kwargs: Any) -> PsycopgDB:
+    return PsycopgDB(conn, **kwargs)  # type: ignore[arg-type]
 
 
 def _sqls(conn: FakeConn) -> list[str]:
@@ -304,3 +306,71 @@ class TestStreamSavepoint:
             [r async for r in db.stream("SELECT x")]
         names = [s for s in _sqls(conn) if s.startswith("SAVEPOINT ")]
         assert len(set(names)) == 2
+
+
+class TestStreamCancelSavepoint:
+    # #112.b: a cancellation (or any non-SQL exception) delivered while the
+    # stream is fetching triggers psycopg's cancel just as an early exit
+    # does; the savepoint rollback must keep the transaction usable.
+    @pytest.mark.parametrize(
+        "exc", [asyncio.CancelledError(), KeyboardInterrupt(), ValueError("x")]
+    )
+    async def test_non_sql_exception_that_aborted_rolls_back(self, exc):
+        conn = FakeConn()
+        conn.info.transaction_status = TransactionStatus.INTRANS
+        conn.status_after_stream = TransactionStatus.INERROR
+        conn.stream_rows = [(1,)]
+        conn.stream_error = exc
+        with pytest.raises(type(exc)):
+            async for _ in _db(conn).stream("SELECT x"):
+                pass
+        sql = _sqls(conn)
+        sp = sql[0].removeprefix("SAVEPOINT ")
+        assert sql[2:] == [
+            f"ROLLBACK TO SAVEPOINT {sp}",
+            f"RELEASE SAVEPOINT {sp}",
+        ]
+
+
+class TestOpenStreamWait:
+    # #112.a: a statement issued while a stream holds the connection waits
+    # for it to close, and fails loudly after stream_wait_timeout instead of
+    # blocking on psycopg's connection lock forever.
+    async def test_statement_waits_for_open_stream_to_close(self):
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        db = _db(conn, stream_wait_timeout=None)
+        rows = db.stream("SELECT x")
+        assert await anext(rows) == (1,)
+        pending = asyncio.ensure_future(db.execute("SELECT 1"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not pending.done()
+        await rows.aclose()
+        assert await pending == []
+        assert _sqls(conn) == ["SELECT x", "SELECT 1"]
+
+    @pytest.mark.parametrize("method", ["execute", "execute_one", "stream"])
+    async def test_held_stream_times_out_with_runtime_error(self, method):
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        db = _db(conn, stream_wait_timeout=0.01)
+        held = db.stream("SELECT x")
+        assert await anext(held) == (1,)
+        with pytest.raises(RuntimeError, match="aclosing"):
+            if method == "stream":
+                await anext(db.stream("SELECT y"))
+            else:
+                await getattr(db, method)("SELECT y")
+        await held.aclose()
+        assert await db.execute("SELECT z") == []
+        assert _sqls(conn) == ["SELECT x", "SELECT z"]
+
+    async def test_default_timeout_is_five_seconds(self):
+        assert _db(FakeConn())._stream_wait_timeout == 5.0
+
+    async def test_unstarted_stream_does_not_hold_the_connection(self):
+        conn = FakeConn()
+        db = _db(conn, stream_wait_timeout=0.01)
+        db.stream("SELECT x")
+        assert await db.execute("SELECT 1") == []

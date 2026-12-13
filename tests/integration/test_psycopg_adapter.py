@@ -6,7 +6,9 @@
 # and `$1` inside a literal must all reach the server intact; the former
 # regex translation broke each of them.  #61: leaving a large stream early
 # inside cygnet.transaction used to abort the transaction, and the COMMIT
-# then silently rolled back every earlier write.
+# then silently rolled back every earlier write.  #112: cancelling a large
+# stream must keep the transaction usable, and a held, unclosed stream must
+# make the next statement fail after a timeout rather than hang.
 
 from __future__ import annotations
 
@@ -224,3 +226,47 @@ class TestCommitOfAbortedTransaction:
         with pytest.raises(psycopg.errors.InFailedSqlTransaction):
             await db.execute(sql)
         assert conn.info.transaction_status == TransactionStatus.IDLE
+
+
+class TestStreamLifecycle:
+    async def test_cancel_large_stream_keeps_transaction_usable(self, own_db):
+        """Cancelling the consuming task mid-fetch makes psycopg cancel the
+        query, which aborts the transaction; the stream's savepoint
+        rollback must undo that (#112.b)."""
+        async with cygnet.transaction(own_db) as tx:
+            await cygnet.create(tx, PNum(a=7))
+            seen = 0
+
+            async def consume() -> None:
+                nonlocal seen
+                # No await in the body: this task only yields inside the
+                # stream's fetch, so the cancel lands there.
+                async for _ in tx.stream(f"SELECT generate_series(1, {BIG})"):
+                    seen += 1
+
+            task = asyncio.create_task(consume())
+            while seen == 0:
+                await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert seen < BIG
+            assert own_db._conn.info.transaction_status == TransactionStatus.INTRANS
+            await cygnet.create(tx, PNum(a=8))
+        assert sorted(await own_db.execute("SELECT a FROM pa_nums")) == [(7,), (8,)]
+
+    async def test_held_stream_raises_instead_of_hanging(self):
+        """A statement issued while the caller still holds an unclosed
+        stream used to wait on psycopg's connection lock forever (#112.a)."""
+        async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as c:
+            db = PsycopgDB(c, stream_wait_timeout=0.2)
+            # The outer timeout turns a regression back into a hang into a
+            # failure.
+            async with asyncio.timeout(30), cygnet.transaction(db) as tx:
+                held = tx.stream(f"SELECT generate_series(1, {BIG})")
+                assert await anext(held) == (1,)
+                with pytest.raises(RuntimeError, match="aclosing"):
+                    await tx.execute("SELECT 1")
+                await held.aclose()
+                assert await tx.execute("SELECT 1") == [(1,)]
+            assert c.info.transaction_status == TransactionStatus.IDLE
