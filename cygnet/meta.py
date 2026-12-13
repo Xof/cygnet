@@ -297,7 +297,9 @@ class TableMeta:
         # Rendered (quoted) form, computed once because every FROM / INSERT /
         # UPDATE / DELETE / TRUNCATE reads it; table_name stays raw for the
         # column_defaults cache key.  Also the validation point for names that
-        # bypassed @table (empty, pre-quoted).
+        # bypassed @table (pre-quoted, or an empty dotted part such as "a..b");
+        # a non-str or empty name is already rejected above by
+        # check_identifier_input (#113).
         try:
             self.sql_table: str = quote_table_name(self.table_name)
         except ValueError as e:

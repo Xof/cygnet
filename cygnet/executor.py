@@ -1151,9 +1151,10 @@ class Executor:
                 # problem — driver bug or row not inserted, and the
                 # caller can't distinguish those cases from a
                 # legitimately-NULL PK (PG never produces one).  With
-                # ON CONFLICT DO NOTHING, an empty RETURNING is the
-                # *normal* outcome of a skipped conflict, so we let
-                # None bubble up rather than raising.
+                # ON CONFLICT, an empty RETURNING is a *normal* outcome:
+                # DO NOTHING skipped the conflict, or DO UPDATE ... WHERE
+                # (#115) found its condition false and skipped the row.
+                # We let None bubble up rather than raising.
                 if b._on_conflict is not None:
                     return None
                 raise RuntimeError(
@@ -1183,10 +1184,10 @@ class Executor:
                 # S28 (2026-05-22): symmetric defensive raise matching
                 # the DBKey branch above — AppKey INSERTs with omitted
                 # defaults always produce exactly one RETURNING row
-                # unless ON CONFLICT DO NOTHING skipped it (in which
-                # case the obj's defaulted fields remain None, matching
-                # what the DB would have done).  Anything else is a
-                # driver bug.
+                # unless ON CONFLICT skipped it (DO NOTHING, or a DO UPDATE
+                # ... WHERE whose condition was false; in both the obj's
+                # defaulted fields remain None, matching what the DB would
+                # have done).  Anything else is a driver bug.
                 if b._on_conflict is not None:
                     return None
                 raise RuntimeError(
