@@ -245,6 +245,11 @@ class PrefixOp(_InfixOps):
         return PrefixOp(op="NOT", operand=self)
 
 
+# PG's suffix null tests, whitespace-folded and upper-cased, so a caller's
+# ops(x, "is  null") is caught as surely as is_null(x).
+_UNTYPED_NULL_TESTS = frozenset({"IS NULL", "IS NOT NULL", "ISNULL", "NOTNULL"})
+
+
 @dataclass(frozen=True, eq=False)
 class SuffixOp(_InfixOps):
     """Suffix operator: renders as 'expr OP', e.g., accounts.email IS NULL.
@@ -264,6 +269,25 @@ class SuffixOp(_InfixOps):
 
     operand: Any
     op: str
+
+    def __post_init__(self) -> None:
+        # #94(f): a plain operand binds as $N, and `$1 IS NULL` gives PG
+        # nothing to infer $N's type from, so it fails at execution with
+        # IndeterminateDatatype.  Other suffix operators (IS TRUE,
+        # IS NORMALIZED, IS DOCUMENT, ...) imply a type and bind fine, so
+        # only the null tests, in any of PG's spellings, are refused.
+        if (
+            isinstance(self.op, str)
+            and " ".join(self.op.upper().split()) in _UNTYPED_NULL_TESTS
+            and not hasattr(self.operand, "render_sql")
+        ):
+            raise TypeError(
+                f"an IS NULL / IS NOT NULL test ({self.op.strip()!r}) on a "
+                f"plain {type(self.operand).__name__} {self.operand!r} "
+                f"binds an untyped parameter that PostgreSQL "
+                f"rejects; test the value in Python, or pass a column or a "
+                f"cast literal such as cygnet.lit('NULL::int')"
+            )
 
     def render_sql(self, params: list[Any]) -> str:
         return f"{Predicate._render_child(self.operand, params)} {self.op}"
@@ -946,16 +970,24 @@ def not_exists(subquery: Any) -> _Exists:
     return _Exists(op="NOT EXISTS", subquery=subquery)
 
 
-def _require_renderable(value: Any, position: str) -> None:
-    """Reject a plain Python value in an ordering / grouping / partition
-    position (#70.4).  These positions cannot take a bound parameter the way
-    operands do: PostgreSQL reads `ORDER BY $1` as a constant sort key, not
-    as a column ordinal, so the query would run and silently ignore it."""
+def _require_renderable(value: Any, position: str, *, ordinal: bool = True) -> None:
+    """Reject a plain Python value in a position that renders its argument
+    as SQL rather than binding it.
+
+    Ordering / grouping / partition positions (#70.4) cannot take a bound
+    parameter the way operands do: PostgreSQL reads `ORDER BY $1` as a
+    constant sort key, not as a column ordinal, so the query would run and
+    silently ignore it.  The SELECT list, WHERE, HAVING and DISTINCT ON
+    (#94) call render_sql() on each entry directly, so a plain value there
+    would otherwise surface late as an AttributeError at render time;
+    checking at the builder call names the call that caused it.  `ordinal`
+    adds the cygnet.lit('1') hint only where PG reads an integer constant
+    as a column position."""
     if not hasattr(value, "render_sql"):
+        hint = "; for a column ordinal write cygnet.lit('1')" if ordinal else ""
         raise TypeError(
             f"{position} expects SQL expressions (columns, function calls, "
-            f"cygnet.lit(...)), got {type(value).__name__} {value!r}; for a "
-            f"column ordinal write cygnet.lit('1')"
+            f"cygnet.lit(...)), got {type(value).__name__} {value!r}{hint}"
         )
 
 
