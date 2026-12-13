@@ -925,8 +925,9 @@ async for entry in (
     process(entry)
 ```
 
-The db adapter must implement an async `stream(sql, params)` method;
-`PsycopgDB.stream` is the reference implementation — see
+The db adapter must implement a `stream(sql, params)` method that returns an
+async iterator (an async generator works); `PsycopgDB.stream` is the
+reference implementation — see
 `cygnet/psycopg_db.py`. It uses psycopg's `cursor.stream()` (libpq
 single-row mode), which needs no transaction; streaming inside
 `cygnet.transaction(db)` works too.
@@ -1181,7 +1182,7 @@ Optional methods (duck-typed via `hasattr`, not on the Protocol):
 
 ```python
 # Only required for SelectBuilder.stream():
-async def stream(self, sql: str, params: list | None = None) -> AsyncIterator[tuple]: ...
+def stream(self, sql: str, params: list | None = None) -> AsyncIterator[tuple]: ...  # an async generator function also fits
 
 # Only required for DEFAULT-aware INSERT codegen (None-valued columns
 # with a schema DEFAULT omitted from INSERT, refreshed via RETURNING):
