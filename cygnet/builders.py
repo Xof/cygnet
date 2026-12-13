@@ -1049,6 +1049,7 @@ class InsertBuilder(_Builder):
             if spec is not None and spec.action is None:
                 msg += (
                     "; WHERE is accepted only after DO_UPDATE / DO_UPDATE_FROM_EXCLUDED"
+                    ", as in .ON_CONFLICT(...).DO_UPDATE(...).WHERE(...)"
                 )
             raise TypeError(msg)
         # Single-shot rather than ANDed like other builders' WHERE: the
