@@ -150,6 +150,37 @@ def _pg_fold(name: str) -> str:
     return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in name)
 
 
+# PostgreSQL truncates identifiers to NAMEDATALEN - 1 bytes.
+_PG_IDENT_MAX_BYTES = 63
+
+
+def _reference_name(src: Any) -> str:
+    """The name PG gives a FROM item, as Cygnet renders it (#92, #93).
+
+    An alias if the source has one; otherwise the table name without its
+    schema, which is the name PG expects in FOR UPDATE OF and uses to
+    detect duplicate FROM entries.  CTEs and laterals keep their raw
+    `_sql_name` (ADR 0039: CTE names are emitted unquoted).
+    """
+    if isinstance(src, TableProxy) and not src._alias:
+        return quote_ident(src._meta.table_name.rsplit(".", 1)[-1])
+    return str(src._sql_name)
+
+
+def _reference_key(rendered: str) -> str:
+    """Comparison key for a rendered reference name: the identifier PG sees.
+
+    Quoted names are dequoted and unquoted ones folded, then the result is
+    cut to 63 UTF-8 bytes at a character boundary, as PG does, so two
+    names that differ only past byte 63 compare equal, as they do at PG.
+    """
+    if len(rendered) >= 2 and rendered.startswith('"') and rendered.endswith('"'):
+        ident = rendered[1:-1].replace('""', '"')
+    else:
+        ident = _pg_fold(rendered)
+    return ident.encode()[:_PG_IDENT_MAX_BYTES].decode(errors="ignore")
+
+
 def _check_ctes(
     ctes: tuple[Any, ...], where: str, existing: Sequence[CTE | RecursiveCTE] = ()
 ) -> None:
@@ -241,7 +272,9 @@ class _LockClause:
         # the SQLRenderable signature.
         sql = f"FOR {self.mode}"
         if self.of:
-            of_names = ", ".join(t._sql_name for t in self.of)
+            # PG rejects a schema-qualified name here (#92), so emit the
+            # reference name rather than _sql_name.
+            of_names = ", ".join(_reference_name(t) for t in self.of)
             sql += f" OF {of_names}"
         if self.nowait:
             sql += " NOWAIT"
@@ -443,6 +476,10 @@ class SelectBuilder(_Builder):
         as ``Table(Target).AS("<table>_<fk column>")``, e.g.
         ``nodes_parent_id``; reference its columns through an equally
         aliased proxy.
+
+        FOLLOW verifies that the FK column's table and the target are both in
+        FROM/JOIN, comparing by PG reference name truncated to 63 bytes; it
+        does not model search_path.
         """
         return self._follow("INNER", fk_column)
 
@@ -490,17 +527,26 @@ class SelectBuilder(_Builder):
         # The scope check needs FROM, so FOLLOW can no longer precede it.
         if self._table is None:
             raise ValueError("FOLLOW/LEFT_FOLLOW requires FROM to be set first")
-        # Same reference names that FROM/JOIN emit (cf. the FOR UPDATE OF
-        # scope check in the executor).
-        in_scope = {self._table._sql_name}
-        in_scope.update(jt._sql_name for _kind, jt, _on in self._joins)
-        if target_proxy._sql_name in in_scope:
+        # Compared by PG reference name (#93): audit.users and users both
+        # occupy "users", and names equal in their first 63 bytes collide.
+        in_scope = {_reference_key(_reference_name(self._table))}
+        in_scope.update(
+            _reference_key(_reference_name(jt)) for _kind, jt, _on in self._joins
+        )
+        # The ON references fk_column's table, so PG needs it in scope too.
+        fk_ref = _reference_name(fk_column._table)
+        if _reference_key(fk_ref) not in in_scope:
+            raise ValueError(
+                f"FOLLOW of {field.attr_name}: its table {fk_ref} is not in "
+                f"FROM/JOIN of this query"
+            )
+        if _reference_key(_reference_name(target_proxy)) in in_scope:
             # Deterministic so callers can rebuild the same aliased proxy;
             # the schema part is dropped because an alias cannot be dotted.
             # AS() emits its argument verbatim, so quote here.
             bare_table = target_proxy._meta.table_name.rsplit(".", 1)[-1]
             alias = quote_ident(f"{bare_table}_{field.column_name}")
-            if alias in in_scope:
+            if _reference_key(alias) in in_scope:
                 raise ValueError(
                     f"FOLLOW of {field.attr_name} would alias "
                     f"{target_proxy._meta.table_name} as {alias}, which is "

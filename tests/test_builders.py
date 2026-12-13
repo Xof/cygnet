@@ -1783,6 +1783,123 @@ class TestFollowAutoAlias:
             await cygnet.follow(FakeDB(), order, "customer_id")
 
 
+# --- #93: FOLLOW scope checks use PG reference names --------------------------
+
+
+@dataclasses.dataclass
+@cygnet.table("audit.Members")
+class AuditMember:
+    id: Annotated[int, DBKey]
+    name: str
+
+
+@dataclasses.dataclass
+@cygnet.table("t" * 63 + "2")
+class LongTarget:
+    id: Annotated[int, DBKey]
+
+
+@dataclasses.dataclass
+@cygnet.table("t" * 63 + "1")
+class LongSource:
+    id: Annotated[int, DBKey]
+    ref: Annotated[int, cygnet.ForeignKey(LongTarget)]
+
+
+@dataclasses.dataclass
+@cygnet.table("q" * 63 + "x")
+class LongNode:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int | None, cygnet.ForeignKey(LongNode)]
+
+
+AuditMemberTable = cygnet.Table(AuditMember)
+LongSourceTable = cygnet.Table(LongSource)
+LongNodeTable = cygnet.Table(LongNode)
+
+
+class TestFollowReferenceNames:
+    def test_fk_table_not_in_scope_raises(self):
+        # PG would report "missing FROM-clause entry for table tickets".
+        with pytest.raises(ValueError, match="tickets is not in FROM/JOIN"):
+            cygnet.SELECT(FakeDB()).FROM(MemberTable).FOLLOW(TicketTable.created_by)
+
+    def test_canonical_fk_table_out_of_scope_when_only_aliased_in_query(self):
+        t = TicketTable.AS("t")
+        with pytest.raises(ValueError, match="not in FROM/JOIN"):
+            cygnet.SELECT(FakeDB()).FROM(t).FOLLOW(TicketTable.created_by)
+
+    def test_fk_table_in_scope_via_join(self):
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .FROM(MemberTable)
+            .JOIN(TicketTable, ON=TicketTable.created_by == MemberTable.id)
+            .LEFT_FOLLOW(TicketTable.updated_by)
+            .sql()
+        )
+        assert sql.endswith(
+            'LEFT JOIN "Members" AS "Members_updated_by" '
+            'ON tickets.updated_by = "Members_updated_by".id'
+        )
+
+    def test_schema_qualified_namesake_counts_as_clash(self):
+        # audit."Members" and "Members" share the reference name "Members".
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .FROM(AuditMemberTable)
+            .JOIN(TicketTable, ON=TicketTable.created_by == AuditMemberTable.id)
+            .FOLLOW(TicketTable.created_by)
+            .sql()
+        )
+        assert sql.endswith(
+            'INNER JOIN "Members" AS "Members_created_by" '
+            'ON tickets.created_by = "Members_created_by".id'
+        )
+
+    def test_names_equal_in_first_63_bytes_clash(self):
+        # Both tables are "ttt…" (63 bytes) to PG, so the target clashes with
+        # FROM; the generated alias shares that prefix too, so it is refused.
+        with pytest.raises(ValueError, match="already in this query"):
+            cygnet.SELECT(FakeDB()).FROM(LongSourceTable).FOLLOW(LongSourceTable.ref)
+
+    def test_generated_alias_truncating_onto_source_raises(self):
+        # The alias "qqq…x_parent_id" truncates to the FROM table's name.
+        with pytest.raises(ValueError, match="already in this query"):
+            cygnet.SELECT(FakeDB()).FROM(LongNodeTable).FOLLOW(LongNodeTable.parent_id)
+
+    def test_cte_join_in_scope_does_not_break_follow(self):
+        recent = cygnet.cte(
+            "recent", cygnet.SELECT(FakeDB(), MemberTable.id).FROM(MemberTable)
+        )
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .WITH(recent)
+            .FROM(TicketTable)
+            .JOIN(recent, ON=recent.id == TicketTable.created_by)
+            .FOLLOW(TicketTable.created_by)
+            .sql()
+        )
+        assert sql.endswith('INNER JOIN "Members" ON tickets.created_by = "Members".id')
+
+
+class TestReferenceKey:
+    def test_quoted_name_is_dequoted(self):
+        from cygnet.builders import _reference_key
+
+        assert _reference_key('"A""b"') == 'A"b'
+
+    def test_unquoted_name_folds_ascii_only(self):
+        from cygnet.builders import _reference_key
+
+        assert _reference_key("AbÉ") == "abÉ"
+
+    def test_truncation_respects_character_boundary(self):
+        from cygnet.builders import _reference_key
+
+        # 62 ASCII bytes + a 2-byte character: byte 63 splits it, so PG keeps 62.
+        assert _reference_key('"' + "a" * 62 + "é" + '"') == "a" * 62
+
+
 class TestFollowSQL:
     async def test_follow_generates_get(self):
         """follow() should query the target table by PK."""
