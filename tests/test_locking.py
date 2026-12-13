@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 from typing import Annotated
 
 import pytest
@@ -233,6 +234,24 @@ class TestLockOfValidation:
                 .FOR_UPDATE(of=LogTable)
             ).sql()
 
+    def test_of_unjoined_qualified_table_names_both_forms(self):
+        """#129.4: the error shows the qualified name when it differs."""
+        with pytest.raises(ValueError, match=r"references 'nodes' \(audit\.nodes\)"):
+            (
+                cygnet.SELECT(FakeDB(), AccountTable.name)
+                .FROM(AccountTable)
+                .FOR_UPDATE(of=AuditNodeTable)
+            ).sql()
+
+    def test_of_unjoined_plain_table_names_once(self):
+        with pytest.raises(ValueError) as ei:
+            (
+                cygnet.SELECT(FakeDB(), AccountTable.name)
+                .FROM(AccountTable)
+                .FOR_UPDATE(of=LogTable)
+            ).sql()
+        assert "references 'log_entries', which" in str(ei.value)
+
     async def test_of_joined_table_ok(self):
         db = FakeDB(rows=[])
         sql, _ = (
@@ -334,7 +353,12 @@ class TestLockOfMatchesByReferenceName:
     def test_of_matching_two_entries_raises(self, target):
         # audit.nodes and nodes both occupy "nodes"; PG would silently lock
         # only the first of them.
-        with pytest.raises(ValueError, match=r"matches 2 FROM/JOIN entries.*AS\("):
+        qualified = f" ({target._sql_name})" if target is AuditNodeTable else ""
+        with pytest.raises(
+            ValueError,
+            match=rf"references 'nodes'{re.escape(qualified)}, which matches 2 "
+            r"FROM/JOIN entries.*AS\(",
+        ):
             (
                 cygnet.SELECT(FakeDB())
                 .FROM(AuditNodeTable)

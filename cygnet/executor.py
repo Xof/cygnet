@@ -511,16 +511,21 @@ class Executor:
                 matches = Counter(_reference_key(_reference_name(s)) for s in sources)
                 for t in b._lock.of:
                     ref = _reference_name(t)
+                    # Name the qualified form too when it differs (audit.nodes
+                    # vs nodes): the reference name alone hides which proxy
+                    # the caller passed.
+                    qualified = str(t._sql_name)
+                    shown = repr(ref) if qualified == ref else f"{ref!r} ({qualified})"
                     n = matches[_reference_key(ref)]
                     if n == 0:
                         raise ValueError(
-                            f"FOR_UPDATE/FOR_SHARE OF references {ref!r}, which "
+                            f"FOR_UPDATE/FOR_SHARE OF references {shown}, which "
                             f"is not the FROM table or a joined table in this "
                             f"query"
                         )
                     if n > 1:
                         raise ValueError(
-                            f"FOR_UPDATE/FOR_SHARE OF references {ref!r}, which "
+                            f"FOR_UPDATE/FOR_SHARE OF references {shown}, which "
                             f"matches {n} FROM/JOIN entries; PostgreSQL would "
                             f"lock only the first.  Alias the others with "
                             f".AS() so the reference name is unique"

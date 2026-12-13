@@ -413,6 +413,10 @@ await (
 anywhere else it raises `TypeError`, since INSERT itself has no WHERE
 clause.  Its parameters are numbered after the `SET` values.
 
+This differs from `SELECT`, `UPDATE` and `DELETE`, where repeated `WHERE`
+calls are ANDed together: a second `WHERE` after `DO_UPDATE` raises
+`ValueError` instead.
+
 When `DO NOTHING` skips a row, or a `DO UPDATE … WHERE` condition is
 false, `INSERT … RETURNING` returns no rows and the awaited builder
 yields `None`.  These are the *only* cases where an empty `RETURNING`

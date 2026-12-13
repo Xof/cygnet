@@ -559,6 +559,20 @@ class TestDoUpdateWhere:
         with pytest.raises(TypeError, match="INSERT has no WHERE"):
             b.WHERE(AccountTable.id == 1)
 
+    def test_where_before_action_hints_at_order(self):
+        """#129.2: ON_CONFLICT().WHERE().DO_UPDATE() names the ordering rule."""
+        b = self._base().ON_CONFLICT(AccountTable.email)
+        with pytest.raises(
+            TypeError,
+            match=r"INSERT has no WHERE.*only after DO_UPDATE / DO_UPDATE_FROM",
+        ):
+            b.WHERE(AccountTable.id == 1)
+
+    def test_where_with_no_conflict_clause_has_no_order_hint(self):
+        with pytest.raises(TypeError) as ei:
+            self._base().WHERE(AccountTable.id == 1)
+        assert "only after DO_UPDATE" not in str(ei.value)
+
     def test_where_after_do_nothing_keeps_91_error(self):
         b = self._base().ON_CONFLICT(AccountTable.email).DO_NOTHING()
         with pytest.raises(TypeError, match="INSERT has no WHERE"):

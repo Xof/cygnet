@@ -587,6 +587,12 @@ class SelectBuilder(_Builder):
         # call that caused it (#70.4); a bound $N would sort by a constant.
         for c in columns:
             _require_renderable(c, "ORDER_BY")
+        # Strictly bool: truthiness would sort DESC="no" or DESC=0.0 in a
+        # direction the caller did not clearly ask for.
+        if not isinstance(DESC, bool):
+            raise TypeError(
+                f"ORDER_BY DESC must be a bool, got {type(DESC).__name__} {DESC!r}"
+            )
         direction = "DESC" if DESC else "ASC"
         if NULLS is not None:
             # The executor interpolates the direction verbatim, so NULLS is
@@ -1032,11 +1038,19 @@ class InsertBuilder(_Builder):
         Anywhere else on an INSERT, raises TypeError."""
         spec = self._on_conflict
         if spec is None or spec.action != "update":
-            raise TypeError(
+            msg = (
                 "INSERT has no WHERE clause; to insert only selected rows, "
                 "build the source with SELECT(...).WHERE(...) and pass it to "
                 ".SELECT(src)"
             )
+            # A conflict target with no action yet is the wrong-order
+            # ON_CONFLICT().WHERE().DO_UPDATE() mistake; the generic message
+            # alone would send that caller to INSERT ... SELECT instead.
+            if spec is not None and spec.action is None:
+                msg += (
+                    "; WHERE is accepted only after DO_UPDATE / DO_UPDATE_FROM_EXCLUDED"
+                )
+            raise TypeError(msg)
         # Single-shot rather than ANDed like other builders' WHERE: the
         # condition is one field on the spec, and a second call silently
         # replacing the first is the clobber S35 rejects for the action.
