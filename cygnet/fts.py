@@ -45,7 +45,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .expression import FunctionCall, fn, op
+from .expression import FunctionCall, SQLRenderable, fn, op
 from .predicate import Literal, Predicate
 
 # identifier or schema.identifier, unquoted.  The match is the whole safety
@@ -82,7 +82,7 @@ def matches(vector: Any, query: Any) -> Predicate:
     return op(vector, "@@", query)
 
 
-def to_tsvector(text: Any, config: str = "english") -> FunctionCall:
+def to_tsvector(text: Any, config: str | SQLRenderable = "english") -> FunctionCall:
     """`to_tsvector(config, text)` — parse text into a searchable tsvector.
 
     The config (default "english") controls stemming, stop words, and
@@ -91,7 +91,7 @@ def to_tsvector(text: Any, config: str = "english") -> FunctionCall:
     return fn("to_tsvector")(_config(config), text)
 
 
-def to_tsquery(text: Any, config: str = "english") -> FunctionCall:
+def to_tsquery(text: Any, config: str | SQLRenderable = "english") -> FunctionCall:
     """`to_tsquery(config, text)` — strict tsquery syntax (`a & b | c`).
 
     This is the low-level constructor — most callers want one of the
@@ -102,12 +102,12 @@ def to_tsquery(text: Any, config: str = "english") -> FunctionCall:
     return fn("to_tsquery")(_config(config), text)
 
 
-def plain_query(text: Any, config: str = "english") -> FunctionCall:
+def plain_query(text: Any, config: str | SQLRenderable = "english") -> FunctionCall:
     """`plainto_tsquery(config, text)` — split text on whitespace, AND together."""
     return fn("plainto_tsquery")(_config(config), text)
 
 
-def phrase_query(text: Any, config: str = "english") -> FunctionCall:
+def phrase_query(text: Any, config: str | SQLRenderable = "english") -> FunctionCall:
     """`phraseto_tsquery(config, text)` — like plain_query, but words must be adjacent."""  # noqa: E501
     return fn("phraseto_tsquery")(_config(config), text)
 
@@ -118,7 +118,7 @@ def phrase_query(text: Any, config: str = "english") -> FunctionCall:
 #   - phrase_query: words must appear in order (uses <-> internally).
 #   - web_query: handles bare user input safely; the right default for
 #     anything driven by an end-user search box.
-def web_query(text: Any, config: str = "english") -> FunctionCall:
+def web_query(text: Any, config: str | SQLRenderable = "english") -> FunctionCall:
     """`websearch_to_tsquery(config, text)` — Google-style query syntax.
 
     Supports quoted phrases, OR, and `-` for exclusion.  This is the
@@ -147,7 +147,9 @@ def rank_cd(vector: Any, query: Any) -> FunctionCall:
     return fn("ts_rank_cd")(vector, query)
 
 
-def headline(document: Any, query: Any, config: str = "english") -> FunctionCall:
+def headline(
+    document: Any, query: Any, config: str | SQLRenderable = "english"
+) -> FunctionCall:
     """`ts_headline(config, document, query)` — produce a search-result snippet.
 
     Useful in the SELECT list to highlight matched terms in returned
