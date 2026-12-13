@@ -884,8 +884,8 @@ class SelectBuilder(_Builder):
         """Yield results one at a time without materialising the full list.
 
         Use as `async for row in builder.stream()`.  Requires the db
-        adapter to implement an async `stream(sql, params)` method
-        (PsycopgDB's, built on psycopg's single-row mode, is the
+        adapter to implement a `stream(sql, params)` method returning an
+        async iterator (PsycopgDB's, built on psycopg's single-row mode, is the
         reference; it needs no transaction).
 
         Early exit (S32, #61): this is an async generator holding the

@@ -1446,10 +1446,11 @@ overhead rather than connection management.
 
 #### Informal results
 
-The median across five internally-consistent runs on an Apple M3 Max
-(Python 3.13, a local Dockerised PostgreSQL 16 started with `fsync=off
+The median across five internally-consistent runs on an Apple M3 Max,
+taken after five discarded warm-up passes (Python 3.13, a local
+Dockerised PostgreSQL 18 started with `fsync=off
 synchronous_commit=off full_page_writes=off`, single connection, no
-pooling; refreshed 2026-06-29). The bulk-INSERT rows reset the table to
+pooling; refreshed 2026-12-12). The bulk-INSERT rows reset the table to
 its 100-row seed before each measured round, so every batch size — and
 every ORM — inserts into the same clean state. **These are informal,
 laptop-grade numbers — read them as orders of magnitude, not a benchmark
@@ -1458,38 +1459,42 @@ in each row.
 
 | Operation | Cygnet/psycopg | Cygnet/asyncpg | SA/psycopg | SA/asyncpg | Django |
 |---|---|---|---|---|---|
-| SELECT by primary key (1 row)   | 309   | 258   | 401   | 367   | 320   |
-| SELECT all (100 rows)           | 301   | **293** | 496   | 498   | 372   |
-| JOIN posts→accounts (1000 rows) | **2,124** | 3,279 | 5,773 | 5,838 | 5,915 |
-| INSERT one row                  | 267   | **253** | 868   | 873   | 258   |
-| Bulk INSERT (50 rows)           | **535** | 630   | 1,805 | 3,049 | 1,428 |
-| Bulk INSERT (1000 rows)         | 10,391 | **5,882** | 17,299 | 14,775 | 12,194 |
+| SELECT by primary key (1 row)   | 310   | 292   | 453   | 443   | 397   |
+| SELECT all (100 rows)           | **329** | **330** | 682   | 686   | 494   |
+| JOIN posts→accounts (1000 rows) | **2,445** | **2,433** | 6,547 | 6,467 | 5,886 |
+| INSERT one row                  | 291   | **270** | 980   | 967   | 288   |
+| Bulk INSERT (50 rows)           | **485** | 518   | 2,330 | 2,175 | 904   |
+| Bulk INSERT (1000 rows)         | 3,606 | **3,490** | 24,983 | 20,686 | 9,753 |
 
-The SELECT-by-PK row is left **unbolded on purpose** — the cells are
-close in absolute terms and within run-to-run noise (see the first
+The SELECT-by-PK row is left **unbolded on purpose** — the Cygnet cells
+are close in absolute terms and within run-to-run noise (see the first
 caveat below), so picking a "winner" there would over-read the spread.
+Where the two Cygnet drivers land within about 1% of each other, both
+cells are bold.
 
 The honest reading is "Cygnet's overhead is small," not "Cygnet is
 fastest." A thin SQL builder *should* sit close to the driver — there's
 little between your call and the wire. Cygnet (on either driver) is
-fastest-or-tied on every row. Two results stand out at scale. On the
-**1000-row bulk INSERT**, Cygnet/asyncpg's single multi-row `VALUES`
-statement is ~2× faster than Django's `bulk_create` and ~2.5× faster than
-SQLAlchemy's unit-of-work on asyncpg (~3× on psycopg) — the gap *widens* with batch size, because a
-per-object ORM pays per object while Cygnet emits one statement. And a
-**driver crossover**: psycopg and asyncpg are neck-and-neck on small
-ops, but at 1000 rows Cygnet/asyncpg pulls ~1.8× ahead of
-Cygnet/psycopg on the bulk INSERT. These figures predate the move to
-psycopg's `AsyncRawCursor` and were not re-measured, so no cause is claimed
-for the gap here. The caveats matter as much
-as the numbers:
+fastest-or-tied on every row. The result that stands out is at scale:
+on the **1000-row bulk INSERT**, Cygnet's single multi-row `VALUES`
+statement is ~2.7–2.8× faster than Django's `bulk_create` and ~6× faster
+than SQLAlchemy's unit-of-work (~5.9× on asyncpg, ~6.9× on psycopg) —
+the gap *widens* with batch size, because a per-object ORM pays per
+object while Cygnet emits one statement. Within Cygnet, the two drivers
+are now within about 7% of each other at every size. The previous
+refresh (PostgreSQL 16, before `PsycopgDB` moved to psycopg's
+`AsyncRawCursor`) had Cygnet/asyncpg ~1.8× ahead of Cygnet/psycopg on
+the 1000-row bulk INSERT; both the server and the adapter changed
+between the two measurements, so no single cause is claimed for the gap
+closing. The caveats matter as much as the numbers:
 
-- **The single-row read and 50-row bulk rows are the noisy ones.** Their
-  cells run to ~25% run-to-run variation; the lean cells in the
-  SELECT-by-PK row in particular are within noise of one another, so
-  don't read fine-grained ordering into them. The 1000-row bulk row is
-  the steadiest signal (~3–7% variation) because the per-op work dwarfs
-  the timing jitter.
+- **Read the noisy cells coarsely.** The two Cygnet JOIN cells and the
+  50-row bulk Cygnet/psycopg cell ran to ~25–37% run-to-run spread;
+  most other cells stayed under ~10%, with the 100-row SELECT and
+  1000-row bulk rows the steadiest (~2–9%). Gaps of a few percent
+  between neighbouring cells — the two Cygnet drivers on most rows, and
+  the SELECT-by-PK cells — are within noise, so don't read fine-grained
+  ordering into them.
 - **The database is deliberately fast.** `fsync=off`,
   `synchronous_commit=off`, and `full_page_writes=off` on a localhost
   Docker PG make commits nearly free, which *maximises* the visible
@@ -1501,9 +1506,9 @@ as the numbers:
   and SA each pay one event-loop entry (`loop.run_until_complete`) *per
   measured op*; Django's sync path pays none. This inflates the async
   ORMs' *absolute* numbers on cheap ops — it's why Django reads as
-  competitive on INSERT-one (258 µs) despite issuing the same
+  competitive on INSERT-one (288 µs) despite issuing the same
   `INSERT … RETURNING`. Even carrying that tax Cygnet/asyncpg edges it
-  (253 µs); strip the loop spin and the gap widens. A real async app
+  (270 µs); strip the loop spin and the gap widens. A real async app
   amortises one loop across many awaits.
 - **SA's read columns understate Cygnet's lead.** The SA session is
   reused across rounds and the read ops never commit/expire, so
@@ -1516,14 +1521,17 @@ as the numbers:
   `AsyncSession` construction + a unit-of-work flush + BEGIN/COMMIT vs
   Cygnet's single autocommit statement; the large SA insert ratios are
   session/UoW idiom, not raw statement cost.
-- **The driver axis (asyncpg vs psycopg) crosses over by result-set
-  shape.** Within Cygnet, asyncpg wins on writes and single-row reads,
-  is roughly flat at 100 rows, and is about 1.5× *slower* on the 1000-row
-  JOIN. That crossover is the asyncpg adapter's Approach A: it converts
-  each asyncpg `Record` to a tuple at the boundary (keeping hydration
-  on Cygnet's fast positional path), a fixed per-row cost that only
-  pays off where there's little per-row hydration. See `THEORY.md` for
-  the rationale. The SA driver swap is mixed/neutral — its ORM
+- **The driver axis (asyncpg vs psycopg) is close to flat.** Within
+  Cygnet, asyncpg is 3–7% ahead on the single-row read, the
+  single-row INSERT and the 1000-row bulk INSERT, ~7% behind on the
+  (noisy) 50-row bulk INSERT, and level on the 100-row SELECT and the
+  1000-row JOIN. The asyncpg adapter's Approach A converts each asyncpg
+  `Record` to a tuple at the boundary (keeping hydration on Cygnet's
+  fast positional path), a fixed per-row cost. The previous refresh
+  measured asyncpg ~1.5× slower on the 1000-row JOIN and attributed
+  that to this cost; in these numbers the two drivers are level on
+  that row, inside its noise. See `THEORY.md` for the
+  rationale. The SA driver swap is mixed/neutral — its ORM
   machinery dominates the driver.
 - **Object richness is a real trade-off, not a measurement error.**
   Cygnet returns inert dataclasses; SA and Django return

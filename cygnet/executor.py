@@ -640,7 +640,8 @@ class Executor:
 
         Avoids materialising the full result set in memory — useful for
         analytics-shaped queries that return many rows.  The underlying
-        db adapter must implement `stream(sql, params) -> AsyncIterator[tuple]`;
+        db adapter must implement `stream(sql, params) -> AsyncIterator[tuple]`,
+        a plain method returning an async iterator (an async generator works);
         PsycopgDB.stream (psycopg's single-row mode, no transaction
         required) is the reference implementation.
         """
@@ -650,8 +651,8 @@ class Executor:
         if not hasattr(self._db, "stream"):
             raise TypeError(
                 f"{type(self._db).__name__} does not implement stream(); "
-                "the db adapter must provide an async stream(sql, params) "
-                "method to support streaming SELECTs"
+                "the db adapter must provide a stream(sql, params) method "
+                "returning an async iterator to support streaming SELECTs"
             )
         sql, params = self.render_select(b)
         # Yield-per-row; mapping is done lazily so the row buffer never
