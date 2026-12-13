@@ -38,6 +38,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from .ident import check_identifier_input
+
 
 # _PseudoField stands in for FieldMeta.  It is intentionally *not* the
 # real FieldMeta from meta.py: that class carries dataclasses.Field and
@@ -151,6 +153,9 @@ class CTE:
         builder: Any,
         columns: list[str] | None = None,
     ) -> None:
+        # Checked first: the name is rendered verbatim and is also read by
+        # _validated_columns' messages and _make_row_builder.
+        check_identifier_input(name, f"{type(self).__name__} name")
         self._name = name
         self._builder = builder
         self._cols = _validated_columns(
@@ -364,6 +369,7 @@ class RecursiveCTE:
     """
 
     def __init__(self, name: str, columns: list[str], *, union: bool = False) -> None:
+        check_identifier_input(name, "RecursiveCTE name")
         if not columns:
             raise ValueError(
                 "recursive_cte requires an explicit columns=[...]; "

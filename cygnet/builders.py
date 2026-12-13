@@ -39,7 +39,7 @@ from typing import Literal as TypeLiteral
 from .cte import CTE, Lateral, RecursiveCTE
 from .executor import Executor
 from .expression import SQLRenderable, _require_renderable
-from .ident import quote_ident
+from .ident import check_identifier_input, quote_ident
 from .predicate import Literal, Predicate, _All
 from .proxy import ColumnProxy, TableProxy
 
@@ -1035,6 +1035,7 @@ class InsertBuilder(_Builder):
 
     def ON_CONFLICT_CONSTRAINT(self, name: str) -> InsertBuilder:  # noqa: N802
         """Set the conflict target by named constraint."""
+        check_identifier_input(name, "ON_CONFLICT_CONSTRAINT() name")
         current = self._on_conflict or _OnConflictSpec()
         self._on_conflict = replace(current, constraint=name)
         return self
