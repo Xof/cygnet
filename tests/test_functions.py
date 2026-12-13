@@ -114,22 +114,18 @@ class TestCuratedFunctions:
         assert f.lower(AccountTable.name).render_sql(params) == "lower(accounts.name)"
         assert f.upper(AccountTable.name).render_sql(params) == "upper(accounts.name)"
 
-    def test_function_in_having(self):
+    async def test_function_in_having(self):
         """Curated functions slot into HAVING via the comparison operators."""
         from tests.conftest import FakeDB
 
         db = FakeDB(rows=[])
-        import asyncio
 
-        async def _run():
-            await (
-                cygnet.SELECT(db, AccountTable.name)
-                .FROM(AccountTable)
-                .GROUP_BY(AccountTable.name)
-                .HAVING(f.count() > 1)
-            )
-
-        asyncio.run(_run())
+        await (
+            cygnet.SELECT(db, AccountTable.name)
+            .FROM(AccountTable)
+            .GROUP_BY(AccountTable.name)
+            .HAVING(f.count() > 1)
+        )
         assert "HAVING (count(*) > $1)" in db.last_sql
         assert db.last_params == [1]
 

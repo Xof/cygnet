@@ -102,6 +102,13 @@ asyncio_mode = "auto"
 # is indifferent to it.
 asyncio_default_test_loop_scope = "module"
 asyncio_default_fixture_loop_scope = "module"
+# An unclosed event loop or socket is a leak in a test, not noise: sync tests
+# that spin up their own loop with asyncio.run() were the source of the
+# "unclosed event loop" warnings, so fail on any that recur.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 # Default collection scope.  bench/ is intentionally excluded so a bare
 # `pytest` invocation doesn't trigger the benchmark suite — invoke with
 # `pytest bench/` or `just bench` explicitly.
@@ -139,7 +146,6 @@ strict = true
 module = "bench.*"
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
-disallow_untyped_calls = false
 disallow_any_generics = false
 disallow_subclassing_any = false
 warn_return_any = false

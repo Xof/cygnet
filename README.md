@@ -1303,13 +1303,16 @@ reproducible installs.
 ```
 just bootstrap       # create .venv via uv sync, install dev dependencies (locked)
 just check           # fmt + lint + typecheck + unit tests
-just test-all        # full suite including integration (requires Docker)
+just test-integration  # integration tests against CYGNET_TEST_DSN (env or .env)
+just test-all        # full suite; starts Docker PostgreSQL (see below)
 just pg-psql         # open psql against the test container
 ```
 
-To run the integration tests against your own database instead, set
-`CYGNET_TEST_DSN` (the `justfile` loads a `.env` file; copy
-`.env.example` to `.env`). It must be URL form,
+`just test-all` starts its own Docker PostgreSQL and exports its own
+`CYGNET_TEST_DSN`, ignoring any `.env`. To run the integration tests against
+your own database instead, use `just test-integration` with `CYGNET_TEST_DSN`
+set (the `justfile` loads a `.env` file; copy `.env.example` to `.env`). It
+must be URL form,
 `postgresql://user:password@host:port/dbname`: asyncpg rejects
 keyword/value DSNs (`host=… dbname=…`), so the asyncpg tests would fail
 even though psycopg accepts them. Integration tests are skipped when it is

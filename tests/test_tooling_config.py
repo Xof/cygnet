@@ -84,3 +84,11 @@ def test_bench_mypy_relaxation_is_scoped_to_bench_only() -> None:
     bench = overrides[("bench.*",)]
     assert not bench.get("ignore_errors", False)
     assert bench["disallow_untyped_defs"] is False
+    # disable_error_code silences whole error classes, so it must stay limited
+    # to the bench override: not top-level, not on any other override.
+    assert set(bench["disable_error_code"]) == {"attr-defined", "arg-type"}
+    assert "disable_error_code" not in mypy
+    others = [o for key, o in overrides.items() if key != ("bench.*",)]
+    assert all("disable_error_code" not in o for o in others)
+    # Not needed by bench today; keeping it off stops untyped calls creeping in.
+    assert "disallow_untyped_calls" not in bench

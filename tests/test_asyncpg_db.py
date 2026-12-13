@@ -114,11 +114,12 @@ async def test_commit_answered_with_rollback_raises(sql: str) -> None:
     assert conn.calls == [("execute", sql)]
 
 
-async def test_successful_commit_returns_empty() -> None:
+@pytest.mark.parametrize("sql", ["COMMIT", "END", "commit work;", "COMMIT AND CHAIN"])
+async def test_successful_commit_returns_empty(sql: str) -> None:
     conn = FakeConn(status="COMMIT")
 
-    assert await AsyncpgDB(conn).execute("COMMIT") == []
-    assert conn.calls == [("execute", "COMMIT")]
+    assert await AsyncpgDB(conn).execute(sql) == []
+    assert conn.calls == [("execute", sql)]
 
 
 async def test_plain_rollback_does_not_raise() -> None:

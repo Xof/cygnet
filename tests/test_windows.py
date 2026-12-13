@@ -98,25 +98,20 @@ class TestWindowSQL:
         )
         assert sql.endswith(expected_tail)
 
-    def test_window_in_select_list(self):
+    async def test_window_in_select_list(self):
         """A WindowExpression slots into SELECT's columns alongside ColumnProxies."""
         from tests.conftest import FakeDB
 
         db = FakeDB(rows=[])
 
-        async def _run():
-            await cygnet.SELECT(
-                db,
-                EmployeeTable.name,
-                f.row_number().OVER(
-                    partition_by=[EmployeeTable.dept],
-                    order_by=[(EmployeeTable.salary, "DESC")],
-                ),
-            ).FROM(EmployeeTable)
-
-        import asyncio
-
-        asyncio.run(_run())
+        await cygnet.SELECT(
+            db,
+            EmployeeTable.name,
+            f.row_number().OVER(
+                partition_by=[EmployeeTable.dept],
+                order_by=[(EmployeeTable.salary, "DESC")],
+            ),
+        ).FROM(EmployeeTable)
         assert (
             "row_number() OVER (PARTITION BY employees.dept "
             "ORDER BY employees.salary DESC)" in db.last_sql

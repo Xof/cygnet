@@ -8,8 +8,9 @@
 # lived on the module loop, the first contended use in one test would bind the
 # lock to that test's loop and the next test's contended use would raise
 # "bound to a different event loop".  Each test below forces contention
-# (a slow statement holding the lock while a second one queues), so the pair
-# only passes when all tests and the fixture share one loop.
+# deterministically (the test holds the lock itself while a statement queues
+# behind it), so the pair only passes when all tests and the fixture share one
+# loop.
 
 from __future__ import annotations
 
@@ -21,13 +22,26 @@ pytestmark = pytest.mark.integration
 
 
 async def _contend(conn) -> None:
-    # pg_sleep keeps the first statement holding the connection lock long
-    # enough for the second to queue behind it.
-    slow, fast = await asyncio.gather(
-        conn.execute("SELECT pg_sleep(0.02)"), conn.execute("SELECT 1")
-    )
-    assert (await fast.fetchone()) == (1,)
-    await slow.fetchone()
+    # An explicit barrier instead of a slow statement: a pg_sleep only makes
+    # contention likely, and a run where nothing contended would pass without
+    # binding the lock to a loop, i.e. without testing anything.  Holding the
+    # lock here and releasing it only once the statement is observed queued
+    # makes contention certain.  asyncio.Lock exposes no public "has waiters"
+    # check, so this reads its private _waiters deque (None until first wait).
+    lock = conn.lock
+    async with lock:
+        queued = asyncio.create_task(conn.execute("SELECT 1"))
+        for _ in range(1000):
+            # A done task never queued (e.g. the lock is bound to another
+            # loop); awaiting it below surfaces the real error.
+            if queued.done() or getattr(lock, "_waiters", None):
+                break
+            await asyncio.sleep(0)
+        else:
+            queued.cancel()
+            pytest.fail("statement never queued on the connection lock")
+    cur = await queued
+    assert (await cur.fetchone()) == (1,)
 
 
 async def test_first_contended_use_binds_connection_lock(conn):
