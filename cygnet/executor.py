@@ -52,7 +52,7 @@ from typing import Any
 from .annotations import DBKey
 from .cte import Lateral, RecursiveCTE
 from .ident import quote_ident
-from .predicate import _All
+from .predicate import Literal, _All
 from .proxy import ColumnProxy, TableProxy
 
 # Note: ``from .builders import InsertBuilder`` stays function-local in
@@ -444,7 +444,10 @@ class Executor:
                     # here with a pointer rather than at execution.
                     if isinstance(c, ColumnProxy):
                         rendered = quote_ident(c._field.column_name)
-                    elif getattr(c, "_renders_own_direction", False):
+                    elif isinstance(c, Literal):
+                        # isinstance, not the duck-typed direction flag: the
+                        # pass-through is a trust grant, and any renderable
+                        # could carry that attribute (#90).
                         rendered = c.render_sql(params)
                     else:
                         raise ValueError(

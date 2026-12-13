@@ -6,6 +6,8 @@ from __future__ import annotations
 import dataclasses
 from typing import Annotated
 
+import pytest
+
 import cygnet
 import cygnet.functions as f
 from cygnet.annotations import DBKey
@@ -171,3 +173,77 @@ class TestWindowLogicalConnectives:
         params = []
         assert (~w).render_sql(params) == f"NOT ({over})"
         assert params == []
+
+
+class TestOverDirectionWhitelist:
+    """#90: OVER(order_by=[(expr, dir)]) interpolates dir into SQL, so only the
+    PostgreSQL sort-direction grammar may get through."""
+
+    def test_injection_attempt_rejected(self):
+        with pytest.raises(ValueError, match="direction"):
+            f.row_number().OVER(
+                order_by=[(EmployeeTable.salary, "ASC; DROP TABLE emp; --")]
+            )
+
+    @pytest.mark.parametrize("bad", [5, None, b"DESC", ("DESC",)])
+    def test_non_str_direction_rejected(self, bad):
+        with pytest.raises(TypeError, match="direction"):
+            f.row_number().OVER(order_by=[(EmployeeTable.salary, bad)])
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "",
+            "   ",
+            "DESCENDING",
+            "NULLS FIRST",
+            "NULLS LAST",
+            "ASC NULLS",
+            "DESC NULLS MIDDLE",
+            "ASC ASC",
+            "USING <",
+            "DESC NULLS FIRST LAST",
+            "de\N{LATIN SMALL LETTER LONG S}c",
+            "asc\xa0nulls first",
+        ],
+    )
+    def test_off_grammar_direction_rejected(self, bad):
+        with pytest.raises(ValueError, match="direction"):
+            f.row_number().OVER(order_by=[(EmployeeTable.salary, bad)])
+
+    @pytest.mark.parametrize(
+        ("given", "rendered"),
+        [
+            ("asc", "ASC"),
+            (" Desc ", "DESC"),
+            ("desc  nulls\tfirst", "DESC NULLS FIRST"),
+            ("ASC NULLS LAST", "ASC NULLS LAST"),
+            ("asc nulls first", "ASC NULLS FIRST"),
+            ("DESC\nNULLS LAST", "DESC NULLS LAST"),
+        ],
+    )
+    def test_valid_direction_rendered_canonically(self, given, rendered):
+        expr = f.row_number().OVER(order_by=[(EmployeeTable.salary, given)])
+        assert expr.render_sql([]) == (
+            f"row_number() OVER (ORDER BY employees.salary {rendered})"
+        )
+
+    def test_str_subclass_renders_plain_canonical_text(self):
+        class Shifty(str):
+            def upper(self):
+                return "DESC; DROP TABLE emp"
+
+        expr = f.row_number().OVER(order_by=[(EmployeeTable.salary, Shifty("desc"))])
+        assert expr.render_sql([]) == (
+            "row_number() OVER (ORDER BY employees.salary DESC)"
+        )
+
+    def test_lowercase_asc_on_literal_still_skips_implicit_suffix(self):
+        # Canonicalising "asc" to "ASC" keeps the Literal opt-out (#70.1)
+        # working for case variants.
+        expr = f.row_number().OVER(order_by=[(cygnet.lit("a DESC"), "asc")])
+        assert expr.render_sql([]) == "row_number() OVER (ORDER BY a DESC)"
+
+    def test_literal_with_nulls_clause_gets_suffix(self):
+        expr = f.row_number().OVER(order_by=[(cygnet.lit("a"), "ASC NULLS FIRST")])
+        assert expr.render_sql([]) == ("row_number() OVER (ORDER BY a ASC NULLS FIRST)")

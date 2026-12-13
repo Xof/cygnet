@@ -959,6 +959,38 @@ def _require_renderable(value: Any, position: str) -> None:
         )
 
 
+# The sort-direction grammar PostgreSQL accepts in a window ORDER BY, minus
+# USING <op>.  OVER() interpolates the direction into SQL verbatim, so it is
+# whitelisted rather than escaped (#90); a bare NULLS FIRST/LAST is refused so
+# the direction is always explicit in what the caller wrote.
+_WINDOW_DIRECTIONS = frozenset(
+    f"{d}{nulls}"
+    for d in ("ASC", "DESC")
+    for nulls in ("", " NULLS FIRST", " NULLS LAST")
+)
+
+
+def _normalise_direction(direction: Any) -> str:
+    """Canonicalise an OVER(order_by=...) direction or raise.  Case and
+    whitespace are folded so "desc  nulls last" is accepted, and the canonical
+    uppercase form is returned: WindowSpec.render_sql compares against "ASC"
+    to apply the Literal opt-out, so a lowercase "asc" must not slip past it."""
+    if not isinstance(direction, str):
+        raise TypeError(
+            f"OVER(order_by=...) direction must be a str, got "
+            f"{type(direction).__name__} {direction!r}"
+        )
+    # ASCII only: str.upper()/split() are Unicode-aware, so a long-s "desc" or
+    # a no-break-space separator would otherwise be folded into a match.
+    canonical = " ".join(direction.split()).upper() if direction.isascii() else ""
+    if canonical not in _WINDOW_DIRECTIONS:
+        raise ValueError(
+            f"OVER(order_by=...) direction must be ASC or DESC, optionally "
+            f"followed by NULLS FIRST or NULLS LAST; got {direction!r}"
+        )
+    return canonical
+
+
 @dataclass(frozen=True, eq=False)
 class FunctionCall(_InfixOps):
     """A SQL function call: `NAME(arg1, arg2, ...)`.
@@ -1021,7 +1053,8 @@ class FunctionCall(_InfixOps):
         partition_by accepts any iterable of SQLRenderables; order_by
         accepts either bare renderables (default ASC) or
         ``(col, "DESC")`` / ``(col, "ASC")`` tuples for explicit
-        direction.  ``frame`` is a raw SQL string for the rare case
+        direction; a direction may add ``NULLS FIRST`` / ``NULLS LAST``,
+        and anything else raises.  ``frame`` is a raw SQL string for the rare case
         you need an explicit ``ROWS BETWEEN ...`` / ``RANGE BETWEEN ...``
         — interpolated verbatim, so treat it as trusted.
 
@@ -1044,7 +1077,7 @@ class FunctionCall(_InfixOps):
             if isinstance(entry, tuple):
                 col, direction = entry
                 _require_renderable(col, "OVER(order_by=...)")
-                normalised_order.append((col, direction))
+                normalised_order.append((col, _normalise_direction(direction)))
             else:
                 _require_renderable(entry, "OVER(order_by=...)")
                 normalised_order.append((entry, "ASC"))
@@ -1063,8 +1096,9 @@ class WindowSpec:
     """The OVER (...) part of a window expression.
 
     partition_by is a tuple of SQLRenderables; order_by is a tuple of
-    (renderable, "ASC"|"DESC") pairs already normalised by
-    FunctionCall.OVER.  frame is an optional raw SQL string (e.g.
+    (renderable, direction) pairs already validated and canonicalised by
+    FunctionCall.OVER (direction is interpolated, so it must not be built
+    here from unvalidated input).  frame is an optional raw SQL string (e.g.
     ``"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"``).
 
     Kept frozen so a WindowSpec can be reused across multiple
