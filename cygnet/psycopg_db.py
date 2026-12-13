@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -86,9 +87,22 @@ class PsycopgDB:
     Statements run on ``psycopg.AsyncRawCursor`` (native ``$N``
     placeholders), so a ``cursor_factory`` configured on the connection
     is not used.
+
+    An open ``stream()`` holds the connection until it is exhausted or
+    closed.  A statement issued meanwhile (``execute``, ``execute_one``
+    or another ``stream``) waits up to ``stream_wait_timeout`` seconds
+    (default 5; ``None`` waits indefinitely) for it to close, then raises
+    RuntimeError.  The wait lets a stream abandoned with a bare ``break``
+    finish its garbage-collector cleanup; a stream the caller still holds
+    must be closed with ``contextlib.aclosing()`` or exhausted.
     """
 
-    def __init__(self, conn: psycopg.AsyncConnection[Any]) -> None:
+    def __init__(
+        self,
+        conn: psycopg.AsyncConnection[Any],
+        *,
+        stream_wait_timeout: float | None = 5.0,
+    ) -> None:
         # A warning, not an error: raising would break existing callers
         # who drive commits themselves on a non-autocommit connection.
         if not conn.autocommit:
@@ -105,10 +119,37 @@ class PsycopgDB:
         # here at outermost transaction entry.  Initialised to None so
         # the cygnet.DBAdapter Protocol conformance check is honest.
         self._transaction_task: Any = None
+        # Open-stream tracking (#112): without it, a statement issued while
+        # a stream is still open blocks on psycopg's connection lock forever.
+        # The event is created per open period rather than once here so it
+        # binds to whichever event loop the stream runs on.
+        self._stream_wait_timeout = stream_wait_timeout
+        self._open_streams = 0
+        self._streams_closed = asyncio.Event()
+
+    async def _wait_for_open_streams(self) -> None:
+        # Waiting rather than raising at once keeps the supported bare-break
+        # path working: its stream is closed by the asyncgen finalizer, which
+        # may not have run yet when the caller's next statement arrives.
+        if not self._open_streams:
+            return
+        try:
+            async with asyncio.timeout(self._stream_wait_timeout):
+                # Re-checked in a loop: another stream may open between this
+                # one closing and this task resuming.
+                while self._open_streams:
+                    await self._streams_closed.wait()
+        except TimeoutError:
+            raise RuntimeError(
+                "a stream() on this connection is still open; close it with "
+                "contextlib.aclosing() or exhaust it before running another "
+                "statement on the same connection"
+            ) from None
 
     async def execute(
         self, sql: str, params: list[Any] | None = None
     ) -> list[tuple[Any, ...]]:
+        await self._wait_for_open_streams()
         async with AsyncRawCursor(self._conn) as cur:
             await cur.execute(sql, params or [])
             # PostgreSQL answers COMMIT on an aborted transaction by rolling
@@ -134,6 +175,7 @@ class PsycopgDB:
     async def execute_one(
         self, sql: str, params: list[Any] | None = None
     ) -> tuple[Any, ...] | None:
+        await self._wait_for_open_streams()
         async with AsyncRawCursor(self._conn) as cur:
             await cur.execute(sql, params or [])
             # Same "no result set" test as execute(): fetchone() raises on a
@@ -157,6 +199,7 @@ class PsycopgDB:
         # _in_transaction, so transactions opened outside cygnet are
         # covered too.  Outside a transaction the cancel only ends this
         # statement, so no savepoint is needed.
+        await self._wait_for_open_streams()
         savepoint: str | None = None
         if self._conn.info.transaction_status == TransactionStatus.INTRANS:
             savepoint = f"cygnet_stream_{next(_stream_savepoint_ids)}"
@@ -171,11 +214,23 @@ class PsycopgDB:
                     AsyncGenerator[tuple[Any, ...], None],
                     cur.stream(sql, params or []),
                 )
+                if not self._open_streams:
+                    self._streams_closed = asyncio.Event()
+                self._open_streams += 1
                 try:
                     async for row in rows:
                         yield row
                 finally:
-                    await rows.aclose()
+                    # The stream counts as closed only once psycopg's
+                    # generator has released the connection lock, and before
+                    # the savepoint cleanup below, whose own execute() would
+                    # otherwise wait on this very stream.
+                    try:
+                        await rows.aclose()
+                    finally:
+                        self._open_streams -= 1
+                        if not self._open_streams:
+                            self._streams_closed.set()
         except BaseException as exc:
             if savepoint is not None:
                 await self._end_stream_savepoint(savepoint, exc)
@@ -186,9 +241,13 @@ class PsycopgDB:
     async def _end_stream_savepoint(self, savepoint: str, exc: BaseException) -> None:
         """Close a stream's savepoint after the stream ended abnormally.
 
-        Rolls back to the savepoint only for an early exit (GeneratorExit)
-        that left the transaction aborted, i.e. when psycopg's cancel hit.
-        After a bare ``break`` this cleanup runs late, from the GC
+        Rolls back to the savepoint only when the stream ended for a reason
+        other than a SQL error and left the transaction aborted, i.e. when
+        psycopg's cancel hit: an early exit (GeneratorExit), a task
+        cancellation or KeyboardInterrupt delivered mid-fetch (#112), or any
+        other non-psycopg exception.  The enclosing transaction then stays
+        usable.  Rolling back only on an aborted transaction matters because
+        after a bare ``break`` this cleanup runs late, from the GC
         finalizer, and the caller's next statement may already have run
         inside the savepoint; rolling back unconditionally would silently
         discard that write.  A SQL error raised by the stream itself leaves
@@ -196,7 +255,10 @@ class PsycopgDB:
         """
         status = self._conn.info.transaction_status
         try:
-            if isinstance(exc, GeneratorExit) and status == TransactionStatus.INERROR:
+            if (
+                not isinstance(exc, psycopg.Error)
+                and status == TransactionStatus.INERROR
+            ):
                 await self.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 await self.execute(f"RELEASE SAVEPOINT {savepoint}")
             elif status == TransactionStatus.INTRANS:

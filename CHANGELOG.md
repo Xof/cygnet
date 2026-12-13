@@ -69,6 +69,7 @@
 * A `COMMIT` rolled back by the server is detected on both adapters (#95). `AsyncpgDB` ran `COMMIT` through `fetch()`, which drops the status tag, so committing an aborted transaction looked like success; it now uses `execute()` and raises `InFailedSQLTransactionError` on the `ROLLBACK` tag. Both adapters share one matcher for every commit spelling (`COMMIT`, `END`, with or without `WORK` / `TRANSACTION` and a trailing semicolon).
 * The `fts` helpers' `config` annotation is `str | SQLRenderable`, matching what they accept, so passing a SQL expression such as a `regconfig` column type-checks (#94). Typing only.
 * The integration suite's module-scoped connection fixture uses a module event loop, so psycopg's connection lock no longer binds to a per-test loop and breaks the next test (#96); `bench/` is type-checked in CI (#99).
+* `PsycopgDB.stream` lifecycle (#112). A statement issued while a stream is still open on the same `PsycopgDB` used to hang forever on psycopg's connection lock; it now waits up to `stream_wait_timeout` seconds (new keyword argument, default 5, `None` waits indefinitely) for the stream to close, then raises `RuntimeError`. Cancelling the task that iterates a stream inside a transaction (or a `KeyboardInterrupt`) no longer leaves the transaction aborted: the stream's savepoint is rolled back, as on an early exit.
 
 ## Release 1.2, 2026-06-29: "Taking to water"
 
