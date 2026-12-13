@@ -450,7 +450,7 @@ class TestLiteralSQL:
     async def test_order_by_nulls_non_str_raises(self, bad):
         db = FakeDB(rows=[])
         builder = cygnet.SELECT(db).FROM(AccountTable)
-        with pytest.raises(TypeError, match="NULLS"):
+        with pytest.raises(TypeError, match=r"ORDER_BY NULLS must be"):
             builder.ORDER_BY(AccountTable.name, NULLS=bad)
 
     async def test_order_by_nulls_str_subclass_renders_plain_text(self):

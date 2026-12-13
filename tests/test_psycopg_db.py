@@ -158,6 +158,38 @@ class TestExecuteOne:
         assert await _db(conn).execute_one("SELECT 1 WHERE false") is None
 
 
+class _AnyStatement(dict):  # type: ignore[type-arg]
+    """A results map that answers every SQL text with the same outcome, for
+    tests that assert on the statement the adapter chose to send."""
+
+    def __init__(self, outcome: tuple[Any, list[tuple[Any, ...]], str]) -> None:
+        super().__init__()
+        self._outcome = outcome
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return self._outcome
+
+
+class TestColumnDefaults:
+    async def test_returns_attnames_and_passes_table_name_as_parameter(self):
+        conn = FakeConn()
+        conn.results = _AnyStatement(
+            (("attname",), [("created_at",), ("id",)], "SELECT 2")
+        )
+        got = await _db(conn).column_defaults('"Events"')
+        assert got == {"created_at", "id"}
+        sql, params = conn.log[0]
+        # The (already quoted) table name travels as $1 for to_regclass, not
+        # spliced into the text, so it cannot alter the statement.
+        assert "to_regclass($1)" in sql
+        assert params == ['"Events"']
+
+    async def test_unresolved_table_gives_empty_set(self):
+        conn = FakeConn()
+        conn.results = _AnyStatement((("attname",), [], "SELECT 0"))
+        assert await _db(conn).column_defaults("nope") == set()
+
+
 class TestAutocommitWarning:
     def test_non_autocommit_connection_warns(self):
         with pytest.warns(RuntimeWarning, match="autocommit=True"):
