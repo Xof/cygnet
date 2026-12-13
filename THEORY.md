@@ -275,8 +275,9 @@ detail.
   that skips the conversion entirely. The conversion is a fixed per-row tax, and the
   early measurements showed the shape that predicts: asyncpg ahead on writes and
   single-row reads (nothing per-row to tax), flat around 100 rows, and slower on a
-  1000-row, two-objects-per-row JOIN (~1.5× on the PostgreSQL 16 refresh). The later
-  PostgreSQL 18 refresh no longer shows that loss — the two Cygnet drivers are level
+  1000-row, two-objects-per-row JOIN (1.11× slower in the design-spec results, and
+  ~1.5× slower in the PostgreSQL 16 README refresh). The PostgreSQL 18
+  refresh no longer shows that loss — the two Cygnet drivers are level
   on the JOIN, inside its run-to-run spread, and the driver axis is close to flat
   overall — so no net loss is claimed. The per-row cost is still the design
   rationale: asyncpg shipped as a first cut, with Approach B left as the next step if
