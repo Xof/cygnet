@@ -365,6 +365,31 @@ class TestEmptyNames:
         with pytest.raises(ValueError, match=r"E2\.__cygnet_table__ must not be empty"):
             cygnet.Table(E2)
 
+    # A hand-set __cygnet_table__ skips @table's own validation, so Table()
+    # is where quote_table_name's error is caught and re-wrapped with the
+    # class name (the bare message does not say which model is at fault).
+    def test_hand_set_pre_quoted_table_name_names_the_class(self):
+        @dataclasses.dataclass
+        class E3:
+            id: Annotated[int, DBKey]
+
+        E3.__cygnet_table__ = '"x"'  # type: ignore[attr-defined]
+        with pytest.raises(
+            ValueError, match=r"^E3: table name '\"x\"' is already quoted"
+        ):
+            cygnet.Table(E3)
+
+    def test_hand_set_empty_dotted_part_names_the_class(self):
+        @dataclasses.dataclass
+        class E4:
+            id: Annotated[int, DBKey]
+
+        E4.__cygnet_table__ = "a..b"  # type: ignore[attr-defined]
+        with pytest.raises(
+            ValueError, match=r"^E4: table name 'a\.\.b' has an empty dotted part"
+        ):
+            cygnet.Table(E4)
+
 
 class TestIdentifierInputBoundary:
     # #92: every public entry point that takes an identifier rejects a

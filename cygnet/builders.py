@@ -303,11 +303,9 @@ class _Builder:
     # for IDE autocomplete and mypy.  InsertBuilder also overrides it, to
     # reject the call except as the ON CONFLICT DO UPDATE condition (#115).
     def WHERE(self, predicate: SQLRenderable | _All) -> _Builder:
-        # Multiple WHERE() calls are ANDed together in executor._render_where.
-        # This is intentional: it lets callers conditionally chain filters
-        # without manually building compound predicates.
-        self._append_predicate(predicate)
-        return self
+        # Kept only so the base type exposes WHERE; every concrete builder
+        # overrides it (see above), so a body here would be dead code.
+        raise NotImplementedError  # pragma: no cover
 
     def _append_predicate(self, predicate: SQLRenderable | _All) -> None:
         # Shared by every WHERE override.  The executor renders each entry

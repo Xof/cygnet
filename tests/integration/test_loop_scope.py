@@ -32,10 +32,15 @@ async def _contend(conn) -> None:
     async with lock:
         queued = asyncio.create_task(conn.execute("SELECT 1"))
         for _ in range(1000):
-            # A done task never queued (e.g. the lock is bound to another
-            # loop); awaiting it below surfaces the real error.
-            if queued.done() or getattr(lock, "_waiters", None):
+            if getattr(lock, "_waiters", None):
                 break
+            if queued.done():
+                # Finished without ever waiting.  If it failed (e.g. the lock
+                # is bound to another loop), re-raise that real error.
+                # Otherwise execute() did not take conn.lock at all, and the
+                # test would pass without exercising any contention.
+                queued.result()
+                pytest.fail("execute did not wait on conn.lock")
             await asyncio.sleep(0)
         else:
             queued.cancel()
