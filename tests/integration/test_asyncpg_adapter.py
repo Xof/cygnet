@@ -164,6 +164,28 @@ class TestAsyncpgAdapter:
         # A shared FK value is fetched once and re-associated.
         assert makers[0] is makers[2]
 
+    async def test_commit_of_aborted_transaction_raises(self, db):
+        # #95(a): a caught SQL error leaves the transaction aborted; PG runs
+        # its COMMIT as ROLLBACK and reports no error, so the adapter must.
+        g = Gizmo(id=None, name="AbortedCommit", qty=5)
+        with pytest.raises(asyncpg.exceptions.InFailedSQLTransactionError):
+            async with cygnet.transaction(db):
+                await cygnet.INSERT(db).INTO(GizmoTable).VALUES(g)
+                with pytest.raises(asyncpg.exceptions.DivisionByZeroError):
+                    await db.execute("SELECT 1/0")
+        assert db._in_transaction is False
+        assert not db._conn.is_in_transaction()
+        assert await cygnet.get(db, GizmoTable, id=g.id) is None
+
+    async def test_commit_spelling_variant_of_aborted_transaction_raises(self, db):
+        # #95(b): END is a commit too; the matcher must catch it.
+        await db.execute("BEGIN")
+        with pytest.raises(asyncpg.exceptions.DivisionByZeroError):
+            await db.execute("SELECT 1/0")
+        with pytest.raises(asyncpg.exceptions.InFailedSQLTransactionError):
+            await db.execute("end;")
+        assert not db._conn.is_in_transaction()
+
     async def test_nested_savepoint_rollback_keeps_outer_work(self, db):
         outer = Gizmo(id=None, name="SpOuter", qty=1)
         inner_ok = Gizmo(id=None, name="SpInnerOk", qty=2)

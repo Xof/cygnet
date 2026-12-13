@@ -10,8 +10,11 @@
 #
 # Transaction control: Cygnet drives BEGIN/COMMIT/SAVEPOINT/... through
 # execute() as raw SQL.  asyncpg's fetch() accepts those directly (each returns
-# an empty result set — verified against asyncpg), so execute() routes
-# everything uniformly through fetch(); no special-casing of control statements.
+# an empty result set — verified against asyncpg), so execute() routes them
+# through fetch() like any other statement.  The one exception is a commit:
+# fetch() discards the status tag, and PostgreSQL reports a commit of an
+# aborted transaction only through that tag (ROLLBACK, no error), so commits
+# go through Connection.execute(), which returns it (#95).
 #
 # stream() and column_defaults() are intentionally NOT implemented in this
 # first cut (Cygnet treats both as optional protocol methods — SelectBuilder
@@ -34,6 +37,8 @@ except ImportError as e:  # pragma: no cover — exercised via install matrix
         "or bring your own adapter — Cygnet's db protocol is duck-typed "
         "(see cygnet.DBAdapter for the required members)."
     ) from e
+
+from cygnet._commit import COMMIT_ROLLED_BACK_MESSAGE, is_commit_statement
 
 
 class AsyncpgDB:
@@ -72,6 +77,15 @@ class AsyncpgDB:
     ) -> list[tuple[Any, ...]]:
         # asyncpg.fetch takes positional args; Cygnet passes a $N-ordered list.
         # Transaction-control statements also flow through here and return [].
+        if is_commit_statement(sql):
+            # Raise rather than let cygnet.transaction exit cleanly with all
+            # its writes rolled back; same error type and text as PsycopgDB.
+            status = await self._conn.execute(sql, *(params or []))
+            if status == "ROLLBACK":
+                raise asyncpg.exceptions.InFailedSQLTransactionError(
+                    COMMIT_ROLLED_BACK_MESSAGE
+                )
+            return []
         records = await self._conn.fetch(sql, *(params or []))
         return [tuple(r) for r in records]
 

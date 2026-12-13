@@ -6,7 +6,9 @@
 # PostgreSQL, no asyncpg.connect — locking the two contracts a mock can prove:
 #   1. execute()/execute_one() convert asyncpg Records to PLAIN tuples at the
 #      boundary (the property Cygnet's positional hydration fast path relies on).
-#   2. The DELIBERATE omission of stream() and column_defaults() documented in
+#   2. A COMMIT the server answers with the ROLLBACK tag (an aborted
+#      transaction) raises instead of returning [] (#95).
+#   3. The DELIBERATE omission of stream() and column_defaults() documented in
 #      AsyncpgDB's docstring.  These are probed via hasattr by SelectBuilder
 #      .stream() (stream fallback) and the DEFAULT-aware INSERT codegen gate, so
 #      their ABSENCE is a load-bearing contract — assert it explicitly.
@@ -20,7 +22,7 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("asyncpg")
+asyncpg = pytest.importorskip("asyncpg")
 from cygnet.asyncpg_db import AsyncpgDB  # noqa: E402
 
 
@@ -34,13 +36,24 @@ class FakeConn:
     """
 
     def __init__(
-        self, fetch_rows: list[Any] | None = None, fetchrow_row: Any = None
+        self,
+        fetch_rows: list[Any] | None = None,
+        fetchrow_row: Any = None,
+        status: str = "OK",
     ) -> None:
         self._fetch_rows = fetch_rows or []
         self._fetchrow_row = fetchrow_row
+        # Status tag execute() reports, as asyncpg's Connection.execute does.
+        self._status = status
+        self.calls: list[tuple[str, str]] = []
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        self.calls.append(("fetch", sql))
         return self._fetch_rows
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        self.calls.append(("execute", sql))
+        return self._status
 
     async def fetchrow(self, sql: str, *args: Any) -> Any:
         return self._fetchrow_row
@@ -85,6 +98,36 @@ async def test_execute_empty_result() -> None:
     db = AsyncpgDB(FakeConn(fetch_rows=[]))
 
     assert await db.execute("BEGIN") == []
+
+
+@pytest.mark.parametrize("sql", ["COMMIT", "END", "commit work;", "COMMIT AND CHAIN"])
+async def test_commit_answered_with_rollback_raises(sql: str) -> None:
+    # #95(a): fetch() discards the status tag, so a COMMIT that PostgreSQL
+    # executed as ROLLBACK (the transaction was already aborted) looked like
+    # success.  The adapter must run it via execute() and raise.
+    conn = FakeConn(status="ROLLBACK")
+
+    with pytest.raises(
+        asyncpg.exceptions.InFailedSQLTransactionError, match="ROLLBACK"
+    ):
+        await AsyncpgDB(conn).execute(sql)
+    assert conn.calls == [("execute", sql)]
+
+
+async def test_successful_commit_returns_empty() -> None:
+    conn = FakeConn(status="COMMIT")
+
+    assert await AsyncpgDB(conn).execute("COMMIT") == []
+    assert conn.calls == [("execute", "COMMIT")]
+
+
+async def test_plain_rollback_does_not_raise() -> None:
+    # Only a commit statement turns the ROLLBACK tag into an error; an
+    # explicit ROLLBACK keeps the uniform fetch() path.
+    conn = FakeConn(status="ROLLBACK")
+
+    assert await AsyncpgDB(conn).execute("ROLLBACK") == []
+    assert conn.calls == [("fetch", "ROLLBACK")]
 
 
 async def test_execute_one_returns_tuple() -> None:

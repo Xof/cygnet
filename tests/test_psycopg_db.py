@@ -176,6 +176,18 @@ class TestCommitOnAbortedTransaction:
         with pytest.raises(psycopg.errors.InFailedSqlTransaction, match="ROLLBACK"):
             await _db(conn).execute("COMMIT")
 
+    @pytest.mark.parametrize(
+        "sql",
+        ["END", "COMMIT;", "commit work", "COMMIT AND NO CHAIN", "END TRANSACTION"],
+    )
+    async def test_other_commit_spellings_answered_with_rollback_raise(self, sql):
+        # #95(b): the check matched only the bare word COMMIT, so END,
+        # COMMIT WORK and the rest let an aborted transaction pass silently.
+        conn = FakeConn()
+        conn.results[sql] = (None, [], "ROLLBACK")
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction, match="ROLLBACK"):
+            await _db(conn).execute(sql)
+
     async def test_successful_commit_and_plain_rollback_do_not_raise(self):
         conn = FakeConn()
         conn.results["COMMIT"] = (None, [], "COMMIT")
