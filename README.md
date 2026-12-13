@@ -1454,23 +1454,22 @@ pooling; refreshed 2026-12-12). The bulk-INSERT rows reset the table to
 its 100-row seed before each measured round, so every batch size — and
 every ORM — inserts into the same clean state. **These are informal,
 laptop-grade numbers — read them as orders of magnitude, not a benchmark
-league table.** Median µs per operation; **bold** marks the fastest cell
-in each row.
+league table.** Median µs per operation. A cell would be **bold** only if
+its lead over the runner-up exceeded the run-to-run spread of both cells.
 
 | Operation | Cygnet/psycopg | Cygnet/asyncpg | SA/psycopg | SA/asyncpg | Django |
 |---|---|---|---|---|---|
 | SELECT by primary key (1 row)   | 310   | 292   | 453   | 443   | 397   |
-| SELECT all (100 rows)           | **329** | **330** | 682   | 686   | 494   |
-| JOIN posts→accounts (1000 rows) | **2,445** | **2,433** | 6,547 | 6,467 | 5,886 |
-| INSERT one row                  | 291   | **270** | 980   | 967   | 288   |
-| Bulk INSERT (50 rows)           | **485** | 518   | 2,330 | 2,175 | 904   |
-| Bulk INSERT (1000 rows)         | 3,606 | **3,490** | 24,983 | 20,686 | 9,753 |
+| SELECT all (100 rows)           | 329   | 330   | 682   | 686   | 494   |
+| JOIN posts→accounts (1000 rows) | 2,445 | 2,433 | 6,547 | 6,467 | 5,886 |
+| INSERT one row                  | 291   | 270   | 980   | 967   | 288   |
+| Bulk INSERT (50 rows)           | 485   | 518   | 2,330 | 2,175 | 904   |
+| Bulk INSERT (1000 rows)         | 3,606 | 3,490 | 24,983 | 20,686 | 9,753 |
 
-The SELECT-by-PK row is left **unbolded on purpose** — the Cygnet cells
-are close in absolute terms and within run-to-run noise (see the first
-caveat below), so picking a "winner" there would over-read the spread.
-Where the two Cygnet drivers land within about 1% of each other, both
-cells are bold.
+No row clears that rule in this refresh: the largest lead over a
+runner-up is 6.8% (50-row bulk INSERT), and every lead is smaller than
+the spread of the cells it compares (see the first caveat below), so no
+cell is bolded.
 
 The honest reading is "Cygnet's overhead is small," not "Cygnet is
 fastest." A thin SQL builder *should* sit close to the driver — there's
