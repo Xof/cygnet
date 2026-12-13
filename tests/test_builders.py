@@ -446,6 +446,15 @@ class TestLiteralSQL:
             builder.ORDER_BY(AccountTable.name, NULLS=bad)
         assert builder._order == []
 
+    @pytest.mark.parametrize("bad", ["no", "", 0, 1, 0.0, None, ("DESC",)])
+    async def test_order_by_desc_non_bool_raises(self, bad):
+        """#129.1: DESC is strictly bool; "no" used to sort descending."""
+        db = FakeDB(rows=[])
+        builder = cygnet.SELECT(db).FROM(AccountTable)
+        with pytest.raises(TypeError, match="ORDER_BY DESC must be a bool"):
+            builder.ORDER_BY(AccountTable.name, DESC=bad)
+        assert builder._order == []
+
     @pytest.mark.parametrize("bad", [1, True, b"LAST", ("LAST",)])
     async def test_order_by_nulls_non_str_raises(self, bad):
         db = FakeDB(rows=[])
