@@ -66,7 +66,7 @@ def _run_two(fn, entered, release, snapshot=lambda r: None):
         try:
             r = fn()
             results[i] = ("ok", r, snapshot(r))
-        except BaseException as e:  # noqa: BLE001 — surfaced via results
+        except BaseException as e:  # surfaced via results
             results[i] = ("err", e, None)
 
     t0 = threading.Thread(target=worker, args=(0,))
@@ -208,7 +208,7 @@ def test_concurrent_fk_target_built_by_other_thread(monkeypatch):
     def build(i: int, cls: type) -> None:
         try:
             results[i] = ("ok", TableMeta(cls))
-        except BaseException as e:  # noqa: BLE001
+        except BaseException as e:
             results[i] = ("err", e)
 
     t0 = threading.Thread(target=build, args=(0, Child))

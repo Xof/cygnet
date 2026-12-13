@@ -378,7 +378,7 @@ class SelectBuilder(_Builder):
         # we keep a single slot until someone needs more).
         self._lock: _LockClause | None = None
 
-    def WITH(self, *ctes: Any) -> SelectBuilder:  # noqa: N802
+    def WITH(self, *ctes: Any) -> SelectBuilder:
         """Prefix one or more CTEs onto this SELECT.
 
         Multiple .WITH() calls accumulate, and a single call accepts any
@@ -415,7 +415,7 @@ class SelectBuilder(_Builder):
         self._joins.append(("LEFT", table, ON))
         return self
 
-    def RIGHT_JOIN(self, table: TableSource, *, ON: Predicate) -> SelectBuilder:  # noqa: N802
+    def RIGHT_JOIN(self, table: TableSource, *, ON: Predicate) -> SelectBuilder:
         """`RIGHT JOIN` — every row of `table` is preserved; rows of the
         FROM-side without a match yield NULL for FROM-side columns.
 
@@ -432,7 +432,7 @@ class SelectBuilder(_Builder):
         self._joins.append(("RIGHT", table, ON))
         return self
 
-    def FULL_JOIN(self, table: TableSource, *, ON: Predicate) -> SelectBuilder:  # noqa: N802
+    def FULL_JOIN(self, table: TableSource, *, ON: Predicate) -> SelectBuilder:
         """`FULL JOIN` (full outer join) — every row of both sides is
         preserved; the unmatched side yields NULL columns.
 
@@ -447,7 +447,7 @@ class SelectBuilder(_Builder):
         self._joins.append(("FULL", table, ON))
         return self
 
-    def JOIN_LATERAL(  # noqa: N802
+    def JOIN_LATERAL(
         self, lat: Lateral, *, ON: SQLRenderable | None = None
     ) -> SelectBuilder:
         """`INNER JOIN LATERAL (subquery) alias ON cond`.
@@ -466,7 +466,7 @@ class SelectBuilder(_Builder):
         self._joins.append(("INNER", lat, on))  # type: ignore[arg-type]
         return self
 
-    def LEFT_JOIN_LATERAL(  # noqa: N802
+    def LEFT_JOIN_LATERAL(
         self, lat: Lateral, *, ON: SQLRenderable | None = None
     ) -> SelectBuilder:
         """LEFT JOIN LATERAL — same as JOIN_LATERAL but produces NULL
@@ -481,7 +481,7 @@ class SelectBuilder(_Builder):
         self._joins.append(("LEFT", lat, on))  # type: ignore[arg-type]
         return self
 
-    def FOLLOW(self, fk_column: Any) -> SelectBuilder:  # noqa: N802
+    def FOLLOW(self, fk_column: Any) -> SelectBuilder:
         """INNER JOIN the table that fk_column references, using the FK relationship.
 
         Semantically equivalent to a manual JOIN with an auto-generated ON:
@@ -500,7 +500,7 @@ class SelectBuilder(_Builder):
         """
         return self._follow("INNER", fk_column)
 
-    def LEFT_FOLLOW(self, fk_column: Any) -> SelectBuilder:  # noqa: N802
+    def LEFT_FOLLOW(self, fk_column: Any) -> SelectBuilder:
         """LEFT JOIN the table that fk_column references, using the FK relationship.
 
         Matches LEFT_JOIN's tuple-return shape; unmatched rows yield None
@@ -580,8 +580,8 @@ class SelectBuilder(_Builder):
     def ORDER_BY(
         self,
         *columns: SQLRenderable,
-        DESC: bool = False,  # noqa: N803
-        NULLS: TypeLiteral["FIRST", "LAST"] | None = None,  # noqa: N803
+        DESC: bool = False,
+        NULLS: TypeLiteral["FIRST", "LAST"] | None = None,
     ) -> SelectBuilder:
         # Checked here rather than at render time so the error names the
         # call that caused it (#70.4); a bound $N would sort by a constant.
@@ -639,7 +639,7 @@ class SelectBuilder(_Builder):
         self._limit = n
         return self
 
-    def OFFSET(self, n: int) -> SelectBuilder:  # noqa: N802
+    def OFFSET(self, n: int) -> SelectBuilder:
         # Same client-side rejection as LIMIT.  OFFSET 0 is a no-op
         # (allowed) but negative is an error.
         if n < 0:
@@ -647,7 +647,7 @@ class SelectBuilder(_Builder):
         self._offset = n
         return self
 
-    def FOR_UPDATE(  # noqa: N802
+    def FOR_UPDATE(
         self,
         *,
         of: TableSource | tuple[TableSource, ...] | list[TableSource] = (),
@@ -674,7 +674,7 @@ class SelectBuilder(_Builder):
         mode = "NO KEY UPDATE" if no_key else "UPDATE"
         return self._set_lock(mode=mode, of=of, nowait=nowait, skip_locked=skip_locked)
 
-    def FOR_SHARE(  # noqa: N802
+    def FOR_SHARE(
         self,
         *,
         of: TableSource | tuple[TableSource, ...] | list[TableSource] = (),
@@ -749,7 +749,7 @@ class SelectBuilder(_Builder):
         )
         return self
 
-    def HAVING(self, predicate: SQLRenderable) -> SelectBuilder:  # noqa: N802
+    def HAVING(self, predicate: SQLRenderable) -> SelectBuilder:
         # HAVING filters post-aggregation, so it can only be meaningful in
         # combination with GROUP_BY.  We don't enforce that here — emitting
         # HAVING without GROUP BY is occasionally useful (e.g. with window
@@ -767,7 +767,7 @@ class SelectBuilder(_Builder):
         self._having.append(predicate)
         return self
 
-    def DISTINCT(self) -> SelectBuilder:  # noqa: N802
+    def DISTINCT(self) -> SelectBuilder:
         # Plain DISTINCT (deduplicate every row).  See DISTINCT_ON for
         # the column-restricted PG variant.
         if self._distinct_on:
@@ -775,7 +775,7 @@ class SelectBuilder(_Builder):
         self._distinct = True
         return self
 
-    def DISTINCT_ON(self, *columns: SQLRenderable) -> SelectBuilder:  # noqa: N802
+    def DISTINCT_ON(self, *columns: SQLRenderable) -> SelectBuilder:
         """`SELECT DISTINCT ON (col, …) …` — keep one row per distinct
         value of the listed columns.
 
@@ -812,28 +812,28 @@ class SelectBuilder(_Builder):
     # accepted: a column proxy renders as its bare column name, lit()
     # passes through, and any other expression raises ValueError.
 
-    def UNION(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
+    def UNION(self, other: SelectBuilder) -> SelectBuilder:
         self._set_ops.append(("UNION", other))
         return self
 
-    def UNION_ALL(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
+    def UNION_ALL(self, other: SelectBuilder) -> SelectBuilder:
         self._set_ops.append(("UNION ALL", other))
         return self
 
-    def INTERSECT(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
+    def INTERSECT(self, other: SelectBuilder) -> SelectBuilder:
         self._set_ops.append(("INTERSECT", other))
         return self
 
-    def INTERSECT_ALL(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
+    def INTERSECT_ALL(self, other: SelectBuilder) -> SelectBuilder:
         self._set_ops.append(("INTERSECT ALL", other))
         return self
 
-    def EXCEPT_(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
+    def EXCEPT_(self, other: SelectBuilder) -> SelectBuilder:
         # Trailing underscore because `except` is a Python keyword.
         self._set_ops.append(("EXCEPT", other))
         return self
 
-    def EXCEPT_ALL(self, other: SelectBuilder) -> SelectBuilder:  # noqa: N802
+    def EXCEPT_ALL(self, other: SelectBuilder) -> SelectBuilder:
         self._set_ops.append(("EXCEPT ALL", other))
         return self
 
@@ -1108,7 +1108,7 @@ class InsertBuilder(_Builder):
         self._values_set = True
         return self
 
-    def BULK_VALUES(self, objs: list[Any]) -> InsertBuilder:  # noqa: N802
+    def BULK_VALUES(self, objs: list[Any]) -> InsertBuilder:
         """Insert many objects in one statement: VALUES (…), (…), ….
 
         All objects must be of the same model class.  The column list is
@@ -1159,7 +1159,7 @@ class InsertBuilder(_Builder):
     # would need extra care to handle skipped rows correctly.  Add
     # later if a real use case appears.
 
-    def ON_CONFLICT(self, *cols: Any) -> InsertBuilder:  # noqa: N802
+    def ON_CONFLICT(self, *cols: Any) -> InsertBuilder:
         """Set the conflict target by column.
 
         Pair with .DO_NOTHING() or .DO_UPDATE(...) / .DO_UPDATE_FROM_EXCLUDED(...).
@@ -1178,7 +1178,7 @@ class InsertBuilder(_Builder):
         self._on_conflict = replace(current, target=cols)
         return self
 
-    def ON_CONFLICT_CONSTRAINT(self, name: str) -> InsertBuilder:  # noqa: N802
+    def ON_CONFLICT_CONSTRAINT(self, name: str) -> InsertBuilder:
         """Set the conflict target by named constraint."""
         check_identifier_input(name, "ON_CONFLICT_CONSTRAINT() name")
         current = self._on_conflict or _OnConflictSpec()
@@ -1199,7 +1199,7 @@ class InsertBuilder(_Builder):
                 "DO_UPDATE_FROM_EXCLUDED is terminal; chain only one"
             )
 
-    def ON_CONFLICT_DO_NOTHING(self) -> InsertBuilder:  # noqa: N802
+    def ON_CONFLICT_DO_NOTHING(self) -> InsertBuilder:
         """`ON CONFLICT DO NOTHING` with no target — silently skip any
         conflict on any unique index or exclusion constraint."""
         self._require_no_action()
@@ -1207,7 +1207,7 @@ class InsertBuilder(_Builder):
         self._on_conflict = replace(current, action="nothing")
         return self
 
-    def DO_NOTHING(self) -> InsertBuilder:  # noqa: N802
+    def DO_NOTHING(self) -> InsertBuilder:
         """Pair with a preceding ON_CONFLICT(*cols) or ON_CONFLICT_CONSTRAINT."""
         self._require_no_action()
         # Chain-time invariant: this is the post-target form, so a
@@ -1227,7 +1227,7 @@ class InsertBuilder(_Builder):
         self._on_conflict = replace(self._on_conflict, action="nothing")
         return self
 
-    def DO_UPDATE(self, **fields: Any) -> InsertBuilder:  # noqa: N802
+    def DO_UPDATE(self, **fields: Any) -> InsertBuilder:
         """`DO UPDATE SET col = value, …` with literal values from kwargs.
 
         For "use the value the new row tried to insert" semantics
@@ -1242,7 +1242,7 @@ class InsertBuilder(_Builder):
         self._on_conflict = replace(current, action="update", set_kwargs=fields)
         return self
 
-    def DO_UPDATE_FROM_EXCLUDED(self, *cols: Any) -> InsertBuilder:  # noqa: N802
+    def DO_UPDATE_FROM_EXCLUDED(self, *cols: Any) -> InsertBuilder:
         """`DO UPDATE SET col1 = EXCLUDED.col1, …` for the listed columns.
 
         EXCLUDED is PG's pseudo-table referring to the row the INSERT
@@ -1256,7 +1256,7 @@ class InsertBuilder(_Builder):
         self._on_conflict = replace(current, action="update", excluded_cols=cols)
         return self
 
-    def SELECT(  # noqa: N802
+    def SELECT(
         self,
         source: SelectBuilder,
         columns: list[str] | None = None,
@@ -1321,7 +1321,7 @@ class UpdateBuilder(_Builder):
         # refer to (#68.2).
         self._ctes: list[CTE | RecursiveCTE] = []
 
-    def WITH(self, *ctes: CTE | RecursiveCTE) -> UpdateBuilder:  # noqa: N802
+    def WITH(self, *ctes: CTE | RecursiveCTE) -> UpdateBuilder:
         """Prefix CTEs onto this UPDATE (`WITH name AS (…) UPDATE …`),
         typically to read SET values from one via `.FROM(cte)`.  Calls
         accumulate, as on SELECT."""
@@ -1371,7 +1371,7 @@ class UpdateBuilder(_Builder):
         self._from_tables.extend(tables)
         return self
 
-    def RETURNING(self, *columns: SQLRenderable) -> UpdateBuilder:  # noqa: N802
+    def RETURNING(self, *columns: SQLRenderable) -> UpdateBuilder:
         # Non-empty: an empty RETURNING() call is meaningless and would
         # produce invalid SQL ("RETURNING ").  Reject up front.
         if not columns:
@@ -1411,7 +1411,7 @@ class DeleteBuilder(_Builder):
         # CTEs prefixed as `WITH … DELETE`, so USING(cte) resolves (#68.2).
         self._ctes: list[CTE | RecursiveCTE] = []
 
-    def WITH(self, *ctes: CTE | RecursiveCTE) -> DeleteBuilder:  # noqa: N802
+    def WITH(self, *ctes: CTE | RecursiveCTE) -> DeleteBuilder:
         """Prefix CTEs onto this DELETE (`WITH name AS (…) DELETE …`),
         typically to filter through one via `.USING(cte)`.  Calls
         accumulate, as on SELECT."""
@@ -1447,7 +1447,7 @@ class DeleteBuilder(_Builder):
         self._append_predicate(predicate)
         return self
 
-    def RETURNING(self, *columns: SQLRenderable) -> DeleteBuilder:  # noqa: N802
+    def RETURNING(self, *columns: SQLRenderable) -> DeleteBuilder:
         if not columns:
             raise ValueError("RETURNING requires at least one column")
         for c in columns:

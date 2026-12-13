@@ -50,7 +50,7 @@ class _Column:
     name: str | None = None
 
 
-def Column(name: str) -> _Column:  # noqa: N802
+def Column(name: str) -> _Column:
     # Factory function so users write Column("col") rather than _Column("col").
     # The leading underscore on the class signals that it's internal; only
     # this function and the two PK singletons above are public API.
@@ -75,7 +75,7 @@ class _ForeignKey:
     target: type
 
 
-def ForeignKey(target: type) -> _ForeignKey:  # noqa: N802
+def ForeignKey(target: type) -> _ForeignKey:
     # Factory function matching the Column() / DBKey / AppKey pattern.
     # Users write ForeignKey(Customer), not _ForeignKey(target=Customer).
     return _ForeignKey(target=target)

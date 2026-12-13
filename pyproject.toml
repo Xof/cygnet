@@ -129,7 +129,7 @@ target-version = "py312"
 line-length = 88
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
+select = ["E", "F", "I", "UP", "RUF100"]
 
 [tool.mypy]
 python_version = "3.12"

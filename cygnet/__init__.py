@@ -17,8 +17,8 @@ sentinel, shadowing the builtin `all` in the importing module.  Prefer
 
 Query verbs are UPPER_CASE (SELECT, INSERT, UPDATE, DELETE, TRUNCATE) to
 mirror SQL and read naturally in Python: `await cygnet.SELECT(db).FROM(T)`.
-The noqa: N802 suppressions silence PEP 8 naming complaints on these
-intentionally-named functions.
+The UPPER_CASE names break PEP 8 function naming on purpose; the N rules
+are not enabled in this project, so these functions carry no suppressions.
 
 This file also hosts cross-cutting helpers that don't belong inside a
 specific builder module — `transaction` (savepoint-based nesting context
@@ -133,7 +133,7 @@ __all__ = [
 ]
 
 
-def Table[T](cls: type[T]) -> TableProxy[T]:  # noqa: N802
+def Table[T](cls: type[T]) -> TableProxy[T]:
     """Create a table proxy from a dataclass.
 
     Returns a cached singleton per class — cygnet.Table(X) is cygnet.Table(X).
@@ -159,23 +159,23 @@ def Table[T](cls: type[T]) -> TableProxy[T]:  # noqa: N802
 # sentinel; the guard lives in the builder, not here.
 
 
-def SELECT(db: DBAdapter, *columns: Any) -> SelectBuilder:  # noqa: N802
+def SELECT(db: DBAdapter, *columns: Any) -> SelectBuilder:
     return SelectBuilder(db, *columns)
 
 
-def INSERT(db: DBAdapter) -> InsertBuilder:  # noqa: N802
+def INSERT(db: DBAdapter) -> InsertBuilder:
     return InsertBuilder(db)
 
 
-def UPDATE(db: DBAdapter) -> UpdateBuilder:  # noqa: N802
+def UPDATE(db: DBAdapter) -> UpdateBuilder:
     return UpdateBuilder(db)
 
 
-def DELETE(db: DBAdapter) -> DeleteBuilder:  # noqa: N802
+def DELETE(db: DBAdapter) -> DeleteBuilder:
     return DeleteBuilder(db)
 
 
-async def TRUNCATE(  # noqa: N802
+async def TRUNCATE(
     db: DBAdapter, *tables: TableProxy[Any], cascade: bool = False
 ) -> None:
     """Truncate one or more tables. Use cascade=True to drop dependent rows.

@@ -193,7 +193,7 @@ class TableProxy[T]:
         # builders._reference_name computes.
         return self._alias if self._alias else self._meta.sql_table
 
-    def AS(self, alias: str) -> TableProxy[T]:  # noqa: N802
+    def AS(self, alias: str) -> TableProxy[T]:
         """Return an aliased view of this proxy: `T.AS("a")` renders as
         `tablename AS a` in FROM/JOIN, and column refs use `a.column`.
 
