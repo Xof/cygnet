@@ -101,6 +101,14 @@ accounts = await (
     .ORDER_BY(AccountTable.id, DESC=True)         # DESC
 )
 
+# NULLS placement: NULLS="FIRST" or NULLS="LAST" (exact upper case; anything
+# else raises) is added after the direction, e.g. "DESC NULLS LAST".
+accounts = await (
+    cygnet.SELECT(db)
+    .FROM(AccountTable)
+    .ORDER_BY(AccountTable.email, DESC=True, NULLS="LAST")
+)
+
 # GROUP BY (requires explicit columns)
 rows = await (
     cygnet.SELECT(db, AccountTable.name)

@@ -132,8 +132,7 @@ class Predicate(_InfixOps):
     # Marks node types whose rendering is an operator expression, so a parent
     # must parenthesise them as operands (see the grouping scope in the file
     # header).  A class attribute rather than an isinstance list: this module
-    # cannot import expression.py at load time, and the duck-typed flag
-    # mirrors Literal._renders_own_direction.
+    # cannot import expression.py at load time.
     _sql_compound = True
 
     # `left` and `right` are deliberately typed as Any because they are
@@ -292,12 +291,11 @@ class Literal:
     sql: str
 
     # ORDER_BY opt-out: a Literal's SQL string may already contain ASC/DESC
-    # (e.g., cygnet.lit("created_at DESC")), so the executor does not append
-    # the implicit ASC.  An explicit DESC is still appended (#70.1); a literal
-    # that also carries a direction then fails loudly in PG instead of the
-    # order being silently reversed.  Other renderables — ColumnProxy,
-    # op(...) results, SuffixOp — get either direction appended.
-    _renders_own_direction = True
+    # (e.g., cygnet.lit("created_at DESC")), so the executor and WindowSpec
+    # skip the implicit ASC for an isinstance(Literal) sort key (#114).  An
+    # explicit direction is still appended (#70.1); a literal that also
+    # carries one then fails loudly in PG instead of the order being silently
+    # changed.
 
     def render_sql(self, params: list[Any]) -> str:
         return self.sql

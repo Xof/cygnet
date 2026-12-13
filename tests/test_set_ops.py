@@ -344,6 +344,20 @@ class TestCompoundOrderBy:
         await left.UNION(right).ORDER_BY(MyLit("1"))
         assert db.last_sql.endswith(") ORDER BY 1")
 
+    async def test_nulls_on_literal_and_column(self):
+        """#114.a: the compound ORDER BY path renders NULLS FIRST/LAST too."""
+        db = FakeDB(rows=[])
+        left = cygnet.SELECT(db, GrantTable.user).FROM(GrantTable)
+        right = cygnet.SELECT(db, GrantTable.user).FROM(GrantTable)
+        await (
+            left.UNION(right)
+            .ORDER_BY(cygnet.lit("1"), NULLS="FIRST")
+            .ORDER_BY(GrantTable.user, DESC=True, NULLS="LAST")
+        )
+        assert db.last_sql.endswith(
+            ' ORDER BY 1 ASC NULLS FIRST, "user" DESC NULLS LAST'
+        )
+
     async def test_without_set_op_column_stays_qualified(self):
         db = FakeDB(rows=[])
         await (

@@ -339,14 +339,14 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   being rewritten by the psycopg adapter's regex — ADR `P1` footgun, `OQ3` — went
   away with the switch to `AsyncRawCursor`.) Window-frame strings share the
   "interpolated verbatim, trusted" property.
-- **`ORDER_BY` appends `ASC`/`DESC` unless the renderable opts out.** The executor
-  checks a `_renders_own_direction` flag and skips the implicit `ASC` when it's set;
-  `Literal` sets it (so `lit("created_at DESC")` controls its own direction), but an
-  explicit `DESC` is still appended (#70.1), while `ColumnProxy`,
-  `op()` results, and `SuffixOp` all take the suffix. The earlier "only `ColumnProxy`
-  gets the suffix" rule silently dropped `DESC` from `op()` expressions — so the flag
-  is the fix, and a new direction-bearing renderable in `ORDER_BY` must set it or it
-  gets a spurious trailing `ASC`.
+- **`ORDER_BY` appends `ASC`/`DESC` unless the sort key is a `Literal`.** The
+  executor (and `WindowSpec`) skips only the implicit `ASC` for an
+  `isinstance(Literal)` key (so `lit("created_at DESC")` controls its own direction);
+  an explicit `DESC` or `NULLS FIRST`/`LAST` is still appended (#70.1), while
+  `ColumnProxy`, `op()` results, and `SuffixOp` all take the suffix. The earlier
+  "only `ColumnProxy` gets the suffix" rule silently dropped `DESC` from `op()`
+  expressions. The check was a duck-typed `_renders_own_direction` flag until #114;
+  it is an `isinstance` test so the opt-out cannot be claimed by a foreign object.
 - **`save()`'s upsert re-reads only what it left to the DEFAULT.** A `None` field
   whose column has a schema `DEFAULT` is omitted from both the `INSERT` list and
   `DO UPDATE SET`, and `RETURNING` reads it back; columns that were sent are not
