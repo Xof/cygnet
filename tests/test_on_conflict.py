@@ -564,7 +564,10 @@ class TestDoUpdateWhere:
         b = self._base().ON_CONFLICT(AccountTable.email)
         with pytest.raises(
             TypeError,
-            match=r"INSERT has no WHERE.*only after DO_UPDATE / DO_UPDATE_FROM",
+            match=(
+                r"INSERT has no WHERE.*only after DO_UPDATE / DO_UPDATE_FROM.*"
+                r"\.ON_CONFLICT\(\.\.\.\)\.DO_UPDATE\(\.\.\.\)\.WHERE\(\.\.\.\)"
+            ),
         ):
             b.WHERE(AccountTable.id == 1)
 
