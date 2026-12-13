@@ -1079,7 +1079,7 @@ class FunctionCall(_InfixOps):
     def __invert__(self) -> PrefixOp:
         return PrefixOp(op="NOT", operand=self)
 
-    def OVER(  # noqa: N802
+    def OVER(
         self,
         *,
         partition_by: tuple[Any, ...] | list[Any] = (),

@@ -122,7 +122,7 @@ pg-up:
         -e POSTGRES_PASSWORD=cygnet \
         -e POSTGRES_DB=cygnet_test \
         -p 5555:5432 \
-        postgres:16-alpine \
+        postgres:18-alpine \
         postgres -c fsync=off -c synchronous_commit=off -c full_page_writes=off
     @echo "Waiting for PostgreSQL..."
     @until docker exec cygnet-test-pg pg_isready -U cygnet -q; do sleep 0.2; done

@@ -57,7 +57,7 @@ def concat(a: Any, b: Any) -> Predicate:
     return op(a, "||", b)
 
 
-def any(col: Any) -> FunctionCall:  # noqa: A001 — shadows builtin intentionally
+def any(col: Any) -> FunctionCall:  # shadows builtin intentionally
     """`ANY(col)` — for use on the right side of a comparison.
 
     Example: `WHERE T.id = arr.any(other_col)` renders as
@@ -72,7 +72,7 @@ def any(col: Any) -> FunctionCall:  # noqa: A001 — shadows builtin intentional
     return fn("ANY")(col)
 
 
-def all(col: Any) -> FunctionCall:  # noqa: A001 — shadows builtin intentionally
+def all(col: Any) -> FunctionCall:  # shadows builtin intentionally
     """`ALL(col)` — like any(), but every element must satisfy the comparison.
 
     Example: `WHERE T.score > arr.all(thresholds)` renders as

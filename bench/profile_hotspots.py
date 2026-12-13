@@ -52,9 +52,9 @@ import cygnet
 
 # Reuse the canonical bench models/tables and the reference FakeDB adapter so
 # this profiler measures exactly the work the pytest benches do — no drift.
-from bench.conftest import Account, AccountTable, PostTable  # noqa: E402
+from bench.conftest import Account, AccountTable, PostTable
 from cygnet import functions as f
-from tests.conftest import FakeDB  # noqa: E402
+from tests.conftest import FakeDB
 
 # Restrict ranked output to frames defined under the package whose name matches
 # this — keeps stdlib/dataclass noise out of the "Cygnet hotspots" table while
