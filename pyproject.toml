@@ -94,6 +94,14 @@ packages = ["cygnet"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# One event loop per test module, for tests and fixtures alike.  The
+# integration `conn` fixture is module-scoped and psycopg's connection lock
+# binds to the first loop that contends for it, so tests on per-function loops
+# break the second test that touches it (tests/integration/test_loop_scope.py).
+# Module scope is the narrowest setting that is correct there; the unit suite
+# is indifferent to it.
+asyncio_default_test_loop_scope = "module"
+asyncio_default_fixture_loop_scope = "module"
 # Default collection scope.  bench/ is intentionally excluded so a bare
 # `pytest` invocation doesn't trigger the benchmark suite — invoke with
 # `pytest bench/` or `just bench` explicitly.
