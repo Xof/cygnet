@@ -236,6 +236,34 @@ class TestSetOps:
         )
         assert [r[0] for r in res] == ["Lonely", "Fred", "Barney"]
 
+    @pytest.mark.parametrize(
+        ("desc", "nulls", "expected"),
+        [
+            (False, "FIRST", [None, "Barney", "Lonely"]),
+            (False, "LAST", ["Barney", "Lonely", None]),
+            (True, "FIRST", [None, "Lonely", "Barney"]),
+            (True, "LAST", ["Lonely", "Barney", None]),
+        ],
+    )
+    async def test_order_by_nulls(self, seeded, desc, nulls, expected):
+        """#114.a: NULLS FIRST/LAST reaches PG and is honoured, on a plain
+        SELECT and after a set operation (where it binds to the compound)."""
+        key = cygnet.lit("NULLIF(name, 'Fred')")
+        res = await (
+            cygnet.SELECT(seeded, key)
+            .FROM(AccTable)
+            .ORDER_BY(key, DESC=desc, NULLS=nulls)
+        )
+        assert [r[0] for r in res] == expected
+        res = await (
+            cygnet.SELECT(seeded, key)
+            .FROM(AccTable)
+            .WHERE(AccTable.id <= 2)
+            .UNION(cygnet.SELECT(seeded, key).FROM(AccTable).WHERE(AccTable.id >= 2))
+            .ORDER_BY(cygnet.lit("1"), DESC=desc, NULLS=nulls)
+        )
+        assert [r[0] for r in res] == expected
+
     async def test_operand_with_own_order_by_limit(self, seeded):
         """B7 end-to-end: a set-op operand carrying its OWN ORDER BY / LIMIT is
         parenthesised and runs against real PG.  Pre-B7 this rendered as invalid

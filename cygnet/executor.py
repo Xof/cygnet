@@ -461,14 +461,16 @@ class Executor:
                         )
                 else:
                     rendered = c.render_sql(params)
-                # Append ASC/DESC unless the renderable opts out.  Literal
-                # opts out of the implicit ASC because its SQL may already
-                # include a direction (e.g., cygnet.lit("created_at DESC")),
-                # but an explicit DESC is always appended (#70.1): dropping it
-                # silently reversed the order, whereas a literal that also
-                # carries a direction fails loudly in PG.  ColumnProxy, op()
-                # results, and SuffixOp take either suffix.
-                if d != "ASC" or not getattr(c, "_renders_own_direction", False):
+                # Append the direction unless it is the implicit ASC on a
+                # Literal, whose SQL may already include one (e.g.,
+                # cygnet.lit("created_at DESC")).  Any explicit direction —
+                # DESC, or NULLS FIRST/LAST — is always appended (#70.1):
+                # dropping it silently changed the order, whereas a literal
+                # that also carries a direction fails loudly in PG.
+                # isinstance rather than a duck-typed flag, matching the
+                # compound pass-through above (#114).  ColumnProxy, op()
+                # results, and SuffixOp take any suffix.
+                if d != "ASC" or not isinstance(c, Literal):
                     rendered += f" {d}"
                 order_parts.append(rendered)
             sql += f" ORDER BY {', '.join(order_parts)}"

@@ -401,6 +401,90 @@ class TestLiteralSQL:
         )
         assert db.last_sql.endswith("ORDER BY accounts.name IS NULL DESC")
 
+    @pytest.mark.parametrize(
+        ("desc", "nulls", "suffix"),
+        [
+            (False, "FIRST", "ASC NULLS FIRST"),
+            (False, "LAST", "ASC NULLS LAST"),
+            (True, "FIRST", "DESC NULLS FIRST"),
+            (True, "LAST", "DESC NULLS LAST"),
+            (True, None, "DESC"),
+        ],
+    )
+    async def test_order_by_nulls_renders_canonical_direction(
+        self, desc, nulls, suffix
+    ):
+        """#114.a: ORDER_BY(NULLS=...) adds NULLS FIRST/LAST after the direction."""
+        db = FakeDB(rows=[])
+        await (
+            cygnet.SELECT(db)
+            .FROM(AccountTable)
+            .ORDER_BY(AccountTable.name, AccountTable.id, DESC=desc, NULLS=nulls)
+        )
+        assert db.last_sql.endswith(
+            f"ORDER BY accounts.name {suffix}, accounts.id {suffix}"
+        )
+
+    async def test_order_by_nulls_on_literal_appends_direction(self):
+        """#114.a: NULLS is explicit, so a Literal sort key gets the full
+        direction appended (only the bare implicit ASC is suppressed)."""
+        db = FakeDB(rows=[])
+        await (
+            cygnet.SELECT(db)
+            .FROM(AccountTable)
+            .ORDER_BY(cygnet.lit("name"), NULLS="LAST")
+        )
+        assert db.last_sql.endswith(" ORDER BY name ASC NULLS LAST")
+
+    @pytest.mark.parametrize(
+        "bad", ["first", "Last", " LAST", "LAST ", "MIDDLE", "", "NULLS LAST"]
+    )
+    async def test_order_by_nulls_off_grammar_raises(self, bad):
+        db = FakeDB(rows=[])
+        builder = cygnet.SELECT(db).FROM(AccountTable)
+        with pytest.raises(ValueError, match="NULLS"):
+            builder.ORDER_BY(AccountTable.name, NULLS=bad)
+        assert builder._order == []
+
+    @pytest.mark.parametrize("bad", [1, True, b"LAST", ("LAST",)])
+    async def test_order_by_nulls_non_str_raises(self, bad):
+        db = FakeDB(rows=[])
+        builder = cygnet.SELECT(db).FROM(AccountTable)
+        with pytest.raises(TypeError, match="NULLS"):
+            builder.ORDER_BY(AccountTable.name, NULLS=bad)
+
+    async def test_order_by_nulls_str_subclass_renders_plain_text(self):
+        """The rendered suffix comes from cygnet's own constants, never from
+        the caller's object, so a str subclass cannot smuggle SQL in."""
+
+        class Shifty(str):
+            def __str__(self):
+                return "LAST; DROP TABLE accounts"
+
+            __format__ = None  # type: ignore[assignment]
+
+        db = FakeDB(rows=[])
+        await (
+            cygnet.SELECT(db)
+            .FROM(AccountTable)
+            .ORDER_BY(AccountTable.name, NULLS=Shifty("LAST"))
+        )
+        assert db.last_sql.endswith("ORDER BY accounts.name ASC NULLS LAST")
+
+    async def test_order_by_foreign_direction_flag_does_not_opt_out(self):
+        """#114.c: only a genuine Literal skips the implicit ASC; a foreign
+        renderable carrying the old duck-typed attribute gets the suffix."""
+
+        class Foreign:
+            _renders_own_direction = True
+
+            def render_sql(self, params):
+                return "x"
+
+        db = FakeDB(rows=[])
+        await cygnet.SELECT(db).FROM(AccountTable).ORDER_BY(Foreign())
+        assert db.last_sql.endswith(" ORDER BY x ASC")
+
     async def test_lit_in_group_by(self):
         db = FakeDB(rows=[("Fred", 3)])
         await (

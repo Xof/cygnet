@@ -55,6 +55,10 @@ TableSource = TableProxy[Any] | CTE | RecursiveCTE
 # rejected), which a plain `obj=None` default cannot do.
 _NO_OBJECT: Any = object()
 
+# ORDER_BY(NULLS=...) -> the suffix appended to ASC/DESC.  A lookup table
+# rather than f"NULLS {NULLS}" so only these literal strings reach the SQL.
+_NULLS_SUFFIXES = {"FIRST": " NULLS FIRST", "LAST": " NULLS LAST"}
+
 
 def _reject_aliased_dml(table: Any, verb: str) -> None:
     """Refuse aliased TableProxies in DML target position.
@@ -341,10 +345,11 @@ class SelectBuilder(_Builder):
         # (RIGHT, FULL), the right side (LEFT, FULL), or neither
         # (INNER) can be NULL for a given join.
         self._joins: list[tuple[str, TableSource, Predicate]] = []
-        # _order entries are (column, "ASC"|"DESC") — the direction is
-        # per-call, not per-column, so ORDER_BY(a, b, DESC=True) flips
-        # both.  Mix directions across separate calls if you need that:
-        # .ORDER_BY(a).ORDER_BY(b, DESC=True).
+        # _order entries are (column, direction), where direction is the
+        # canonical "ASC"|"DESC" [" NULLS FIRST"|" NULLS LAST"] string the
+        # executor interpolates.  The direction is per-call, not per-column,
+        # so ORDER_BY(a, b, DESC=True) flips both.  Mix directions across
+        # separate calls if you need that: .ORDER_BY(a).ORDER_BY(b, DESC=True).
         self._order: list[tuple[Any, str]] = []
         self._group: list[Any] = []
         self._having: list[SQLRenderable] = []
@@ -573,12 +578,33 @@ class SelectBuilder(_Builder):
         self._joins.append((join_type, target_proxy, on_predicate))
         return self
 
-    def ORDER_BY(self, *columns: SQLRenderable, DESC: bool = False) -> SelectBuilder:  # noqa: N803
+    def ORDER_BY(
+        self,
+        *columns: SQLRenderable,
+        DESC: bool = False,  # noqa: N803
+        NULLS: TypeLiteral["FIRST", "LAST"] | None = None,  # noqa: N803
+    ) -> SelectBuilder:
         # Checked here rather than at render time so the error names the
         # call that caused it (#70.4); a bound $N would sort by a constant.
         for c in columns:
             _require_renderable(c, "ORDER_BY")
         direction = "DESC" if DESC else "ASC"
+        if NULLS is not None:
+            # The executor interpolates the direction verbatim, so NULLS is
+            # matched exactly (no case folding, unlike OVER()'s strings) and
+            # the suffix rendered is cygnet's own constant, never the
+            # caller's object: a str subclass cannot alter the SQL text.
+            if not isinstance(NULLS, str):
+                raise TypeError(
+                    f"ORDER_BY NULLS must be 'FIRST', 'LAST' or None, got "
+                    f"{type(NULLS).__name__} {NULLS!r}"
+                )
+            suffix = _NULLS_SUFFIXES.get(NULLS)
+            if suffix is None:
+                raise ValueError(
+                    f"ORDER_BY NULLS must be 'FIRST', 'LAST' or None, got {NULLS!r}"
+                )
+            direction += suffix
         # extend (not append) so ORDER_BY(T.a, T.b) adds two entries.
         self._order.extend((c, direction) for c in columns)
         return self

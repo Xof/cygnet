@@ -11,6 +11,7 @@ import pytest
 import cygnet
 import cygnet.functions as f
 from cygnet.annotations import DBKey
+from cygnet.expression import WindowSpec
 
 
 @dataclasses.dataclass
@@ -247,3 +248,58 @@ class TestOverDirectionWhitelist:
     def test_literal_with_nulls_clause_gets_suffix(self):
         expr = f.row_number().OVER(order_by=[(cygnet.lit("a"), "ASC NULLS FIRST")])
         assert expr.render_sql([]) == ("row_number() OVER (ORDER BY a ASC NULLS FIRST)")
+
+
+class TestWindowSpecValidation:
+    """#114.b: WindowSpec is a frozen dataclass that can be built directly,
+    bypassing OVER()'s normalisation; it re-checks the interpolated
+    direction itself."""
+
+    @pytest.mark.parametrize(
+        "direction", ["ASC", "DESC", "ASC NULLS FIRST", "DESC NULLS LAST"]
+    )
+    def test_canonical_direction_accepted(self, direction):
+        spec = WindowSpec(
+            partition_by=(), order_by=((EmployeeTable.salary, direction),), frame=None
+        )
+        assert spec.render_sql([]) == f"OVER (ORDER BY employees.salary {direction})"
+
+    @pytest.mark.parametrize(
+        "bad", ["asc", "DESC  NULLS LAST", "DESC; DROP TABLE emp", "", "NULLS FIRST"]
+    )
+    def test_non_canonical_direction_rejected(self, bad):
+        with pytest.raises(ValueError, match="direction"):
+            WindowSpec(
+                partition_by=(), order_by=((EmployeeTable.salary, bad),), frame=None
+            )
+
+    @pytest.mark.parametrize("bad", [None, 1, b"ASC"])
+    def test_non_str_direction_rejected(self, bad):
+        with pytest.raises(TypeError, match="direction"):
+            WindowSpec(
+                partition_by=(), order_by=((EmployeeTable.salary, bad),), frame=None
+            )
+
+    def test_str_subclass_direction_rejected(self):
+        class Shifty(str):
+            def __format__(self, spec):
+                return "ASC; DROP TABLE emp"
+
+        with pytest.raises(TypeError, match="direction"):
+            WindowSpec(
+                partition_by=(),
+                order_by=((EmployeeTable.salary, Shifty("ASC")),),
+                frame=None,
+            )
+
+    def test_foreign_direction_flag_does_not_opt_out(self):
+        """#114.c: only a genuine Literal skips the implicit ASC."""
+
+        class Foreign:
+            _renders_own_direction = True
+
+            def render_sql(self, params):
+                return "x"
+
+        expr = f.row_number().OVER(order_by=[Foreign()])
+        assert expr.render_sql([]) == "row_number() OVER (ORDER BY x ASC)"

@@ -20,7 +20,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, Protocol, overload, runtime_checkable
 
-from .predicate import Predicate, _InfixOps
+from .predicate import Literal, Predicate, _InfixOps
 
 
 # The render_sql contract: mutate `params` in place AND return the SQL
@@ -1153,6 +1153,24 @@ class WindowSpec:
     order_by: tuple[tuple[Any, str], ...]
     frame: str | None
 
+    def __post_init__(self) -> None:
+        # Defence in depth (#114): WindowSpec can be built directly, skipping
+        # OVER()'s normalisation, and render_sql interpolates the direction.
+        # Only the canonical form is accepted (no folding here — that is
+        # OVER()'s job), and only a plain str: a subclass could override
+        # __format__ and render different text from what was checked.
+        for _, direction in self.order_by:
+            if type(direction) is not str:
+                raise TypeError(
+                    f"WindowSpec order_by direction must be a str, got "
+                    f"{type(direction).__name__} {direction!r}"
+                )
+            if direction not in _WINDOW_DIRECTIONS:
+                raise ValueError(
+                    f"WindowSpec order_by direction must be one of "
+                    f"{sorted(_WINDOW_DIRECTIONS)}; got {direction!r}"
+                )
+
     def render_sql(self, params: list[Any]) -> str:
         parts: list[str] = []
         if self.partition_by:
@@ -1165,10 +1183,8 @@ class WindowSpec:
                 # Same rule SelectBuilder.ORDER_BY uses: a Literal that may
                 # already contain its own direction (e.g.
                 # cygnet.lit("created_at DESC")) skips only the implicit
-                # ASC; an explicit DESC is always appended (#70.1).
-                if direction != "ASC" or not getattr(
-                    c, "_renders_own_direction", False
-                ):
+                # ASC; an explicit direction is always appended (#70.1).
+                if direction != "ASC" or not isinstance(c, Literal):
                     rendered += f" {direction}"
                 order_parts.append(rendered)
             parts.append(f"ORDER BY {', '.join(order_parts)}")
