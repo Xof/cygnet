@@ -23,7 +23,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from .expression import FieldLike, TableSourceProtocol
-from .ident import quote_ident
+from .ident import check_identifier_input, quote_ident
 from .meta import _BUILD_LOCK, TableMeta
 from .predicate import _InfixOps
 
@@ -221,6 +221,9 @@ class TableProxy[T]:
         # differ, and the new ColumnProxies back-reference `new` (not the
         # canonical proxy), which is what makes their render_sql emit the
         # alias instead of the table name.
+        # An empty alias would read as "unaliased" in _sql_name while still
+        # bypassing the cache; aliases render verbatim, so reject bad input.
+        check_identifier_input(alias, "AS() alias")
         new = object.__new__(type(self))
         new._meta = self._meta
         new._alias = alias

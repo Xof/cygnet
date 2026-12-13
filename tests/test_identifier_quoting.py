@@ -364,3 +364,65 @@ class TestEmptyNames:
         E2.__cygnet_table__ = ""  # type: ignore[attr-defined]
         with pytest.raises(ValueError, match="E2: table name must not be empty"):
             cygnet.Table(E2)
+
+
+class TestIdentifierInputBoundary:
+    # #92: every public entry point that takes an identifier rejects a
+    # non-str with TypeError and an empty or NUL-containing str with
+    # ValueError, at the call, instead of failing obscurely later or
+    # rendering broken SQL.
+
+    @staticmethod
+    def _inner():
+        return cygnet.SELECT(FakeDB(), CST.id).FROM(CST)
+
+    @staticmethod
+    def _entry_points():
+        def on_conflict(name):
+            b = cygnet.INSERT(FakeDB()).INTO(CST).VALUES(CS(None, "a", "b"))
+            return b.ON_CONFLICT_CONSTRAINT(name)
+
+        return [
+            ("Column", Column),
+            ("table", cygnet.table),
+            ("AS", CST.AS),
+            ("cte", lambda n: cygnet.cte(n, TestIdentifierInputBoundary._inner())),
+            (
+                "lateral",
+                lambda n: cygnet.lateral(n, TestIdentifierInputBoundary._inner()),
+            ),
+            ("recursive_cte", lambda n: cygnet.recursive_cte(n, columns=["n"])),
+            ("ON_CONFLICT_CONSTRAINT", on_conflict),
+        ]
+
+    @pytest.mark.parametrize("bad", [5, None, b"name"])
+    def test_non_str_raises_type_error(self, bad):
+        for label, fn in self._entry_points():
+            with pytest.raises(TypeError, match="must be a str"):
+                fn(bad)
+                pytest.fail(f"{label} accepted {bad!r}")
+
+    @pytest.mark.parametrize("bad", ["", "a\x00b"])
+    def test_empty_or_nul_raises_value_error(self, bad):
+        for label, fn in self._entry_points():
+            with pytest.raises(ValueError, match="empty|NUL"):
+                fn(bad)
+                pytest.fail(f"{label} accepted {bad!r}")
+
+    def test_quote_ident_rejects_nul(self):
+        with pytest.raises(ValueError, match="NUL"):
+            quote_ident("a\x00b")
+
+    def test_empty_alias_no_longer_returns_unaliased_proxy(self):
+        with pytest.raises(ValueError, match="empty"):
+            CST.AS("")
+
+    def test_pre_quoted_cte_and_alias_names_still_render_as_given(self):
+        # ADR 0039: CTE names and aliases are emitted verbatim, so a caller
+        # who pre-quotes them must keep working.
+        c = cygnet.cte('"My CTE"', self._inner())
+        a = CST.AS('"A"')
+        sql, _ = cygnet.SELECT(FakeDB(), c.id).WITH(c).FROM(c).sql()
+        assert sql.startswith('WITH "My CTE"(id) AS (')
+        sql, _ = cygnet.SELECT(FakeDB(), a.id).FROM(a).sql()
+        assert sql == 'SELECT "A".id FROM cs AS "A"'

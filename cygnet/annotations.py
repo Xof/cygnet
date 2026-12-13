@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .ident import check_not_prequoted, quote_table_name
+from .ident import check_identifier_input, check_not_prequoted, quote_table_name
 
 
 # Frozen so the two module-level singletons below (DBKey / AppKey) are
@@ -56,8 +56,7 @@ def Column(name: str) -> _Column:  # noqa: N802
     # this function and the two PK singletons above are public API.
     # Empty is rejected here, at the model definition, because it used to be
     # silently treated as "no override" and hid typos (#56).
-    if not name:
-        raise ValueError("Column() name must not be empty")
+    check_identifier_input(name, "Column() name")
     check_not_prequoted(name, "Column() name")
     return _Column(name=name)
 
@@ -94,6 +93,7 @@ def table(name: str) -> Any:
     # because @dataclass mutates the class in place rather than wrapping it.
     # Validated eagerly (#56) so an empty, pre-quoted, or empty-dotted-part
     # name fails at the decorator rather than at the first query.
+    check_identifier_input(name, "table() name")
     quote_table_name(name)
 
     def decorator(cls: Any) -> Any:

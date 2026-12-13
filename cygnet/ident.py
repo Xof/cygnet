@@ -82,6 +82,10 @@ def quote_ident(name: str) -> str:
     """
     if not name:
         raise ValueError("SQL identifier must not be empty")
+    # libpq passes query text as a C string, so a NUL would cut the
+    # statement short; no quoting can carry one through.
+    if "\x00" in name:
+        raise ValueError("SQL identifier must not contain a NUL character")
     if _BARE_IDENT.fullmatch(name) and name not in _PG_KEYWORDS:
         return name
     return '"' + name.replace('"', '""') + '"'
@@ -112,6 +116,25 @@ def quote_table_name(name: str) -> str:
                 f"(Cygnet quotes identifiers itself)"
             )
     return ".".join(quote_ident(p) for p in parts)
+
+
+def check_identifier_input(name: object, what: str) -> None:
+    """Validate an identifier at the public call that accepts it (#92).
+
+    Shared by Column(), table(), TableProxy.AS(), the CTE / LATERAL /
+    recursive-CTE constructors and ON_CONFLICT_CONSTRAINT(), so a wrong
+    argument fails at the call with one consistent message instead of as an
+    AttributeError deep in a str method, or as broken SQL for the names
+    (aliases, CTE and constraint names) that are rendered verbatim.  Only
+    the input's shape is checked; quoting policy is untouched.
+    """
+    if not isinstance(name, str):
+        raise TypeError(f"{what} must be a str, not {type(name).__name__}")
+    if not name:
+        raise ValueError(f"{what} must not be empty")
+    # See quote_ident: PostgreSQL cannot receive a NUL inside query text.
+    if "\x00" in name:
+        raise ValueError(f"{what} must not contain a NUL character")
 
 
 def check_not_prequoted(name: str, what: str) -> None:
