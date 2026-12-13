@@ -24,7 +24,7 @@ from collections.abc import Callable, Sequence
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 from .annotations import DBKey, _Column, _ForeignKey, _PrimaryKey
-from .ident import quote_table_name
+from .ident import check_identifier_input, quote_table_name
 
 
 def _unwrap_optional(t: type) -> type:
@@ -287,6 +287,10 @@ class TableMeta:
         # "is None", not truthiness: a hand-set empty __cygnet_table__ must
         # fail below rather than silently fall back to the default (#56).
         override = target_cls.__dict__.get("__cygnet_table__")
+        # A hand-set attribute bypasses @table's check, so a non-str would
+        # otherwise die as an AttributeError inside quote_table_name (#113).
+        if override is not None:
+            check_identifier_input(override, f"{target_cls.__name__}.__cygnet_table__")
         self.table_name: str = (
             override if override is not None else target_cls.__name__.lower() + "s"
         )

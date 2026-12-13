@@ -276,6 +276,10 @@ class SuffixOp(_InfixOps):
         # IndeterminateDatatype.  Other suffix operators (IS TRUE,
         # IS NORMALIZED, IS DOCUMENT, ...) imply a type and bind fine, so
         # only the null tests, in any of PG's spellings, are refused.
+        # Scope: refuses plain Python values whose type PostgreSQL may be
+        # unable to infer; deliberately stricter than psycopg.  psycopg
+        # binds a typed int/str literal that PG can resolve, but asyncpg and
+        # other untyped binds fail, so the refusal is uniform for portability.
         if (
             isinstance(self.op, str)
             and " ".join(self.op.upper().split()) in _UNTYPED_NULL_TESTS
@@ -284,9 +288,11 @@ class SuffixOp(_InfixOps):
             raise TypeError(
                 f"an IS NULL / IS NOT NULL test ({self.op.strip()!r}) on a "
                 f"plain {type(self.operand).__name__} {self.operand!r} "
-                f"binds an untyped parameter that PostgreSQL "
-                f"rejects; test the value in Python, or pass a column or a "
-                f"cast literal such as cygnet.lit('NULL::int')"
+                f"binds a parameter whose type PostgreSQL may be unable to "
+                f"infer (asyncpg and other untyped binds fail); the result "
+                f"is known in Python anyway, so test the value there, or "
+                f"pass a column or a cast literal such as "
+                f"cygnet.lit('NULL::int')"
             )
 
     def render_sql(self, params: list[Any]) -> str:
@@ -1107,6 +1113,12 @@ class FunctionCall(_InfixOps):
         normalised_order: list[tuple[Any, str]] = []
         for entry in order_by:
             if isinstance(entry, tuple):
+                if len(entry) != 2:
+                    raise TypeError(
+                        f"OVER(order_by=...) tuple entries must be "
+                        f'(expr, "ASC|DESC [NULLS FIRST|LAST]"), '
+                        f"got a {len(entry)}-tuple {entry!r}"
+                    )
                 col, direction = entry
                 _require_renderable(col, "OVER(order_by=...)")
                 normalised_order.append((col, _normalise_direction(direction)))
