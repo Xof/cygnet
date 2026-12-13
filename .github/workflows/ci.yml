@@ -74,7 +74,9 @@ jobs:
         # (CI should never silently resolve a different graph than what
         # was committed).  --group dev pulls in pytest / ruff / mypy /
         # psycopg (a PEP 735 group, so it stays out of published metadata).
-        run: uv sync --locked --group dev
+        # --group bench adds the benchmark deps (pytest-benchmark, django, ...)
+        # so mypy can resolve bench/'s imports; unit tests do not need them.
+        run: uv sync --locked --group dev --group bench
 
       - name: Format check
         run: uv run ruff format --check cygnet tests bench
@@ -84,6 +86,11 @@ jobs:
 
       - name: Type check
         run: uv run mypy cygnet
+
+      # Separate step so a bench typing failure is distinguishable from a
+      # library one; bench/ runs under relaxed overrides (see pyproject.toml).
+      - name: Type check (bench)
+        run: uv run mypy bench
 
       - name: Unit tests
         env:
