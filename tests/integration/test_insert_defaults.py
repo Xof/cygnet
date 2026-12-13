@@ -3,9 +3,10 @@
 # these check that PG accepts it and stores what the DEFAULT rules promise:
 # DEFAULT VALUES for an empty column list (single row, create, save, with
 # ON CONFLICT), "(pk) VALUES (DEFAULT), …" for bulk, per-cell DEFAULT in
-# bulk against a NOT NULL DEFAULT column, kwargs INSERT leaving unnamed
-# columns to their DEFAULT on an adapter without column_defaults, and an
-# expression in DO_UPDATE incrementing a counter.
+# bulk against a NOT NULL DEFAULT column, an AppKey INSERT with an omitted
+# DEFAULT under ON CONFLICT DO NOTHING (inserted vs. skipped), kwargs INSERT
+# leaving unnamed columns to their DEFAULT on an adapter without
+# column_defaults, and an expression in DO_UPDATE incrementing a counter.
 
 from __future__ import annotations
 
@@ -43,6 +44,13 @@ class GT2:
 
 
 @dataclasses.dataclass
+@cygnet.table("gi_ak")
+class GAK:
+    id: Annotated[str, AppKey]
+    status: str | None = None
+
+
+@dataclasses.dataclass
 @cygnet.table("gi_tk")
 class GTK:
     id: Annotated[str, AppKey]
@@ -53,6 +61,7 @@ GWT = cygnet.Table(GW)
 GWDT = cygnet.Table(GWD)
 GT2T = cygnet.Table(GT2)
 GTKT = cygnet.Table(GTK)
+GAKT = cygnet.Table(GAK)
 
 
 class _NoDefaultsDB:
@@ -85,8 +94,12 @@ async def db(conn):
     await conn.execute(
         "CREATE TEMP TABLE gi_tk (id TEXT PRIMARY KEY, hits INT NOT NULL)"
     )
+    await conn.execute(
+        "CREATE TEMP TABLE gi_ak (id TEXT PRIMARY KEY, "
+        "status TEXT NOT NULL DEFAULT 'new')"
+    )
     yield PsycopgDB(conn)
-    for t in ("gi_ws", "gi_wd", "gi_t2", "gi_tk"):
+    for t in ("gi_ws", "gi_wd", "gi_t2", "gi_tk", "gi_ak"):
         await conn.execute(f"DROP TABLE IF EXISTS {t}")
 
 
@@ -167,3 +180,45 @@ class TestDoUpdateExpression:
                 .DO_UPDATE(hits=GTKT.hits + 1)
             )
         assert await _rows(db, "SELECT id, hits FROM gi_tk") == [("a", 3)]
+
+
+class TestAppKeyOmittedDefaultDoNothing:
+    """An AppKey INSERT whose None-valued DEFAULT column is omitted fetches it
+    back with execute_one (RETURNING).  When ON CONFLICT DO NOTHING skips the
+    row, RETURNING yields no row — a normal outcome, not a driver fault — so
+    the executor must return None and leave the object's defaulted field
+    untouched instead of raising (executor.run_insert, AppKey branch)."""
+
+    async def test_inserted_row_refreshes_default_onto_object(self, db):
+        obj = GAK("a")
+        result = await cygnet.INSERT(db).INTO(GAKT).VALUES(obj).ON_CONFLICT_DO_NOTHING()
+        assert result is None
+        assert obj.status == "new"
+        assert await _rows(db, "SELECT id, status FROM gi_ak") == [("a", "new")]
+
+    async def test_conflicting_row_is_skipped_and_returns_none(self, db):
+        await db.execute("INSERT INTO gi_ak VALUES ('a', 'kept')", [])
+        obj = GAK("a")
+        result = await cygnet.INSERT(db).INTO(GAKT).VALUES(obj).ON_CONFLICT_DO_NOTHING()
+        assert result is None
+        # No RETURNING row, so nothing to copy back: the field stays as given.
+        assert obj.status is None
+        assert await _rows(db, "SELECT id, status FROM gi_ak") == [("a", "kept")]
+
+    async def test_conflict_target_form_behaves_the_same(self, db):
+        await db.execute("INSERT INTO gi_ak VALUES ('a', 'kept')", [])
+        obj = GAK("a")
+        result = await (
+            cygnet.INSERT(db).INTO(GAKT).VALUES(obj).ON_CONFLICT(GAKT.id).DO_NOTHING()
+        )
+        assert result is None
+        assert obj.status is None
+
+    async def test_duplicate_without_on_conflict_raises_the_db_error(self, db):
+        # The no-row branch is reserved for DO NOTHING; a plain duplicate must
+        # surface PG's unique violation rather than a swallowed None.
+        import psycopg
+
+        await db.execute("INSERT INTO gi_ak VALUES ('a', 'kept')", [])
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            await cygnet.INSERT(db).INTO(GAKT).VALUES(GAK("a"))

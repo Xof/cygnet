@@ -13,6 +13,7 @@ import os
 
 import psycopg
 import pytest
+import pytest_asyncio
 from psycopg.types.json import JsonbDumper
 
 DSN = os.environ.get("CYGNET_TEST_DSN", "")
@@ -27,7 +28,12 @@ DSN = os.environ.get("CYGNET_TEST_DSN", "")
 psycopg.adapters.register_dumper(dict, JsonbDumper)
 
 
-@pytest.fixture(scope="module")
+# loop_scope="module" puts the connection on the same loop the module's tests
+# run on (pyproject sets asyncio_default_test_loop_scope / fixture_loop_scope to
+# "module").  Left at the function default, tests would run on per-test loops
+# while this connection lives on the module loop, and psycopg's lock binds to
+# whichever loop first contends for it (see test_loop_scope.py).
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def conn():
     """Raw psycopg connection shared across the module."""
     if not DSN:
