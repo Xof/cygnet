@@ -1298,6 +1298,11 @@ class UpdateBuilder(_Builder):
         # produce invalid SQL ("RETURNING ").  Reject up front.
         if not columns:
             raise ValueError("RETURNING requires at least one column")
+        # At the call, not at render: a plain value would otherwise surface
+        # late as an AttributeError (#113).  No ordinal hint; RETURNING
+        # entries are output expressions, not column positions.
+        for c in columns:
+            _require_renderable(c, "RETURNING", ordinal=False)
         self._returning = columns
         return self
 
@@ -1367,6 +1372,8 @@ class DeleteBuilder(_Builder):
     def RETURNING(self, *columns: SQLRenderable) -> DeleteBuilder:  # noqa: N802
         if not columns:
             raise ValueError("RETURNING requires at least one column")
+        for c in columns:
+            _require_renderable(c, "RETURNING", ordinal=False)
         self._returning = columns
         return self
 

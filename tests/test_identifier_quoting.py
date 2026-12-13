@@ -362,7 +362,7 @@ class TestEmptyNames:
             id: Annotated[int, DBKey]
 
         E2.__cygnet_table__ = ""  # type: ignore[attr-defined]
-        with pytest.raises(ValueError, match="E2: table name must not be empty"):
+        with pytest.raises(ValueError, match=r"E2\.__cygnet_table__ must not be empty"):
             cygnet.Table(E2)
 
 
