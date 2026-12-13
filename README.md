@@ -956,7 +956,23 @@ same `PsycopgDB` waits up to `stream_wait_timeout` seconds (a
 wait indefinitely) for the stream to close, then raises `RuntimeError`
 instead of hanging. The wait covers a bare `break`, whose cleanup runs
 shortly afterwards; a stream you still hold a reference to must be closed
-with `aclosing` or exhausted.
+with `aclosing` or exhausted. Open streams are tracked per connection, so
+this holds across several `PsycopgDB` objects wrapping the same connection.
+
+Close every stream before the connection's own `async with` block ends.
+psycopg commits (or rolls back) when that block exits, which needs the
+connection lock an open stream holds, so a stream still held there makes the
+exit hang. When a stream may still be open, call `await db.aclose_streams()`
+first: it closes every open stream on the connection, including those opened
+through another `PsycopgDB` over it, running each one's savepoint cleanup.
+
+```python
+async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as conn:
+    db = PsycopgDB(conn)
+    rows = db.stream("SELECT ...")
+    ...
+    await db.aclose_streams()  # before the block exits
+```
 
 ### Window functions
 

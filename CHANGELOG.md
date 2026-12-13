@@ -46,6 +46,7 @@
 * **The `[psycopg]` extra now requires psycopg 3.2 or later**, the release that added raw cursors (previously 3.1). The import error names the floor.
 * `execute_one` returns `None` for a statement without a result set. A connection that is not in autocommit mode triggers a `RuntimeWarning`. A `cursor_factory` set on the connection is not used.
 * `column_defaults` reports identity columns as defaulted, so a `None` identity field is omitted from `INSERT` instead of being sent as NULL.
+* **`PsycopgDB.aclose_streams()` (#126).** Closes every open `stream()` on the adapter's connection, running each one's savepoint cleanup. psycopg's connection `async with` commits or rolls back on exit under the connection lock, which an open stream holds, so leaving that block with a stream still held hung; close your streams, or call `aclose_streams()`, before it ends. Open-stream tracking is now per connection rather than per `PsycopgDB`, so a second `PsycopgDB` over the same connection waits for (and times out on) the first one's stream instead of blocking forever. `PsycopgDB.stream` is now a plain method that returns the async generator; calling and iterating it is unchanged.
 
 ### Packaging
 

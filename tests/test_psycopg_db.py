@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import warnings
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -406,3 +407,130 @@ class TestOpenStreamWait:
         db = _db(conn, stream_wait_timeout=0.01)
         db.stream("SELECT x")
         assert await db.execute("SELECT 1") == []
+
+    async def test_abandoned_stream_is_finalized_without_the_cycle_collector(self):
+        # The bare-break path relies on the asyncgen finalizer running as
+        # soon as the stream is dropped; a reference cycle through the
+        # stream-tracking state would postpone it to the cycle collector.
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        db = _db(conn, stream_wait_timeout=1.0)
+        gc.disable()
+        try:
+            held = db.stream("SELECT x")
+            assert await anext(held) == (1,)
+            del held
+            assert await db.execute("SELECT 1") == []
+        finally:
+            gc.enable()
+        assert conn.stream_closed
+
+
+class TestAcloseStreams:
+    # #126.1: psycopg's connection `async with` commits or rolls back on
+    # exit under the connection lock, which a held stream owns; this is the
+    # way to release it.
+    async def test_closes_a_held_stream(self):
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        db = _db(conn, stream_wait_timeout=0.01)
+        held = db.stream("SELECT x")
+        assert await anext(held) == (1,)
+        await db.aclose_streams()
+        assert conn.stream_closed
+        with pytest.raises(StopAsyncIteration):
+            await anext(held)
+        assert await db.execute("SELECT 1") == []
+
+    async def test_runs_the_streams_savepoint_cleanup(self):
+        conn = FakeConn()
+        conn.info.transaction_status = TransactionStatus.INTRANS
+        conn.status_after_stream = TransactionStatus.INERROR
+        conn.stream_rows = [(1,), (2,)]
+        db = _db(conn)
+        held = db.stream("SELECT x")
+        assert await anext(held) == (1,)
+        await db.aclose_streams()
+        sp = _savepoint_names(conn)[0].removeprefix("SAVEPOINT ")
+        assert _savepoint_names(conn) == [
+            f"SAVEPOINT {sp}",
+            f"ROLLBACK TO SAVEPOINT {sp}",
+            f"RELEASE SAVEPOINT {sp}",
+        ]
+
+    async def test_leaves_an_unstarted_stream_alone(self):
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        db = _db(conn)
+        unstarted = db.stream("SELECT x")
+        await db.aclose_streams()
+        assert [r async for r in unstarted] == [(1,), (2,)]
+
+    async def test_no_open_streams_is_a_no_op(self):
+        conn = FakeConn()
+        await _db(conn).aclose_streams()
+        assert conn.log == []
+
+    async def test_closes_the_rest_and_reraises_when_one_fails(self):
+        conn = FakeConn()
+        conn.info.transaction_status = TransactionStatus.INTRANS
+        conn.stream_rows = [(1,), (2,)]
+        conn.fail_on = "RELEASE SAVEPOINT"
+        conn.status_on_fail = TransactionStatus.INERROR
+        db = _db(conn)
+        failing = db.stream("SELECT x")
+        assert await anext(failing) == (1,)
+        # Only one stream can be open through the adapter at a time, so a
+        # second open generator is registered directly.
+        other_closed = False
+
+        async def other() -> AsyncIterator[int]:
+            nonlocal other_closed
+            try:
+                yield 1
+            finally:
+                other_closed = True
+
+        other_gen = other()
+        assert await anext(other_gen) == 1
+        db._streams.generators.add(other_gen)  # type: ignore[arg-type]
+        with pytest.raises(psycopg.errors.InFailedSqlTransaction):
+            await db.aclose_streams()
+        assert conn.stream_closed
+        assert other_closed
+
+
+class TestSharedConnection:
+    # #126.3: the lock is the connection's, so open-stream state is too; a
+    # second PsycopgDB over the same connection used to block on the lock.
+    async def test_second_wrapper_waits_for_first_wrappers_stream(self):
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        a = _db(conn, stream_wait_timeout=0.01)
+        b = _db(conn, stream_wait_timeout=0.01)
+        held = a.stream("SELECT x")
+        assert await anext(held) == (1,)
+        with pytest.raises(RuntimeError, match="aclosing"):
+            await b.execute("SELECT y")
+        await held.aclose()
+        assert await b.execute("SELECT z") == []
+        assert _sqls(conn) == ["SELECT x", "SELECT z"]
+
+    async def test_aclose_streams_closes_another_wrappers_stream(self):
+        conn = FakeConn()
+        conn.stream_rows = [(1,), (2,)]
+        a = _db(conn, stream_wait_timeout=0.01)
+        b = _db(conn, stream_wait_timeout=0.01)
+        held = a.stream("SELECT x")
+        assert await anext(held) == (1,)
+        await b.aclose_streams()
+        assert conn.stream_closed
+        assert await b.execute("SELECT z") == []
+
+    async def test_wrappers_over_different_connections_do_not_wait(self):
+        held_conn, other_conn = FakeConn(), FakeConn()
+        held_conn.stream_rows = [(1,), (2,)]
+        held = _db(held_conn).stream("SELECT x")
+        assert await anext(held) == (1,)
+        assert await _db(other_conn, stream_wait_timeout=0.01).execute("SELECT 1") == []
+        await held.aclose()
