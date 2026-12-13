@@ -11,8 +11,10 @@
 # predicates, proxies, JSON/array/FTS helpers, CTEs) either holds state or
 # contributes a render_sql() fragment, but never produces a complete
 # statement.  The exceptions are fixed-shape strings with no builder state:
-# TRUNCATE and transaction control (BEGIN/SAVEPOINT/...) in __init__.py, and
-# the adapter-side catalog query in PsycopgDB.column_defaults.
+# TRUNCATE and transaction control (BEGIN/SAVEPOINT/...) in __init__.py, the
+# adapter-side catalog query in PsycopgDB.column_defaults, and the
+# SAVEPOINT / RELEASE / ROLLBACK TO that PsycopgDB.stream issues around a
+# streamed statement inside a transaction.
 # Concentrating statement assembly here means the $N renumbering invariant, the
 # clause-ordering invariant, and the DEFAULT-aware INSERT codegen
 # all have exactly one place to live and be reasoned about.
@@ -490,8 +492,9 @@ class Executor:
             # table.  PG raises "relation ... in FOR UPDATE is not found in the
             # FROM clause" otherwise, and only at execution — reject it here for
             # a clear error, consistent with the client-side nowait/skip_locked
-            # guard.  Match on _sql_name (the alias if aliased, else the table
-            # name) — the same reference name OF and column refs emit.
+            # guard.  Match on _sql_name (the alias if aliased, else the quoted
+            # table name), the name column refs use; what OF itself emits is
+            # builders._reference_name.
             if b._lock.of:
                 in_scope: set[str] = set()
                 if b._table is not None:

@@ -185,11 +185,12 @@ class TableProxy[T]:
 
     @property
     def _sql_name(self) -> str:
-        # The name that should appear before "." in column refs (and in FOR
-        # UPDATE OF).  Aliased proxies prefer their alias; everything else
-        # falls back to the quoted table name from TableMeta (#56), so the
-        # qualifier always matches what FROM/JOIN emitted.  Aliases are
-        # emitted as given in both places, which keeps them consistent.
+        # The name that should appear before "." in column refs.  Aliased
+        # proxies prefer their alias; everything else falls back to the
+        # quoted table name from TableMeta (#56), so the qualifier always
+        # matches what FROM/JOIN emitted.  FOR UPDATE OF does not use this:
+        # PG wants the schema-less reference name there, which
+        # builders._reference_name computes.
         return self._alias if self._alias else self._meta.sql_table
 
     def AS(self, alias: str) -> TableProxy[T]:  # noqa: N802

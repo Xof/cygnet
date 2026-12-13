@@ -35,7 +35,9 @@ object is duck-typed (two methods and two attributes, plus two optional
 methods — see [The db object](#the-db-object) below).  If you want the
 bundled `PsycopgDB` reference adapter, install the `[psycopg]` extra;
 otherwise the core install stays driver-free and you supply your own
-adapter (`execute` / `execute_one`, optionally `stream`).
+adapter: the required `execute` / `execute_one` methods and the
+`_in_transaction` / `_transaction_task` attributes, optionally `stream` and
+`column_defaults`.
 
 Requires Python 3.12+ and PostgreSQL 14+.
 
@@ -510,7 +512,8 @@ Against real PostgreSQL the per-query round-trip dominates read cost, so
 collapsing N lookups into one is the high-leverage win — prefer
 `follow_many` over a `follow` loop. For an arbitrary batch-by-key fetch
 (not via a declared FK), the same one-query shape is
-`WHERE T.id == cygnet.arrays.any([...])`, which binds the whole list as a
+`WHERE T.id == cygnet.arrays.any([...])` (here and below, `T` stands for any
+table proxy that has the column shown), which binds the whole list as a
 single array parameter (no `IN`-list length limit). For large scans that
 you consume row-by-row rather than re-associate, use `.stream()` (a
 server-side cursor) instead of buffering the whole result.
@@ -848,6 +851,14 @@ await (
 )
 ```
 
+An expression that contains a plain value binds a fresh `$N` every time it is
+rendered, so repeating it in `GROUP_BY`, `DISTINCT_ON` or `ORDER_BY` does not
+match the same expression in the SELECT list:
+`date_trunc($1, ts)` in the list and `date_trunc($2, ts)` in `GROUP BY` are
+different expressions to PostgreSQL, which rejects the query. Refer to the
+SELECT-list entry by ordinal with `cygnet.lit("1")`, or build the expression
+from a `cygnet.lit()` constant (`cygnet.lit("'day'")`) so no parameter is bound.
+
 ### Set operations
 
 ```python
@@ -893,15 +904,17 @@ The db adapter must implement an async `stream(sql, params)` method;
 single-row mode), which needs no transaction; streaming inside
 `cygnet.transaction(db)` works too.
 
-If you `break` out of the `async for` early, wrap the loop in
-`contextlib.aclosing(...)` so the stream's cleanup runs before your next
-statement — a bare `break` leaves cleanup to garbage collection, which
-can run it late. Stopping early cancels the query; inside a transaction,
-`PsycopgDB` runs the stream under a savepoint and, if that cancel aborted
-the transaction, rolls back to it on early exit, so the rest of the
-transaction survives. If a late cleanup
+Inside a transaction, wrap the loop in `contextlib.aclosing(...)` (or
+exhaust the stream) — this is required, not advice. A bare `break` leaves
+cleanup to garbage collection, which can run it late, surface "Task
+exception was never retrieved", or leave the connection locked. Stopping
+early cancels the query; inside a transaction, `PsycopgDB` runs the stream
+under a savepoint and, if that cancel aborted the transaction, rolls back to
+it on early exit, so the rest of the transaction survives. If a late cleanup
 does abort the enclosing transaction, `PsycopgDB` raises at `COMMIT`
 instead of letting PostgreSQL silently turn it into a `ROLLBACK`.
+Outside a transaction a bare `break` is less harmful but still defers
+cleanup, so prefer `aclosing` there too.
 
 ### Window functions
 
@@ -942,6 +955,12 @@ running_sum = f.sum(EmployeeTable.salary).OVER(
     frame="ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
 )
 ```
+
+An `order_by` direction is `ASC` or `DESC`, optionally followed by
+`NULLS FIRST` or `NULLS LAST`, matched case-insensitively with whitespace
+folded (`"desc nulls last"` works). Anything else — `USING <op>`, a bare
+`NULLS FIRST`, any other text — raises `ValueError`, because the direction is
+interpolated into the SQL.
 
 The available curated window functions: `row_number`, `rank`,
 `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`,
@@ -986,7 +1005,11 @@ Either way the names are rendered as the CTE's column list
 Inferred names are the fields' attribute names: a field `user_name`
 declared with `Column("uname")` appears as `cte.user_name`. Column names must be Python
 identifiers that don't start with `_` or collide with the CTE's own
-attributes (`pk`, `fields`, `table_name`, …); rename with `columns=[…]`.
+attributes; rename with `columns=[…]`. The reserved names are `table_name`,
+`sql_table`, `pk`, `fields`, `cls` and `row_builder` (plus `anchor` and `step`
+on a recursive CTE). If an inferred name is one of those (a model field
+called `pk`, say), pass `columns=[…]` with different names; the column list
+renames the inner columns by position.
 A bare `SELECT(db).WITH(c).FROM(c)` returns namedtuples.
 
 `UPDATE` and `DELETE` take `.WITH()` too, so `UPDATE … FROM(cte)` and
@@ -1111,6 +1134,11 @@ Because `DBAdapter` is `runtime_checkable`, custom adapters can
 verify conformance with a plain `isinstance(my_db, cygnet.DBAdapter)`
 check before shipping. The reference `PsycopgDB` adapter implements
 both required AND both optional methods.
+
+An adapter that rewrites placeholder syntax (for example `$N` to `%s`) must
+leave two kinds of text alone: the payload of `cygnet.lit()`, and rendered
+identifiers, whose text can itself contain `%` or `$N` (`Column("pct%")` and
+`Column("cost$1")` render as `"pct%"` and `"cost$1"`). Both reference adapters pass the SQL through unchanged.
 
 ### Reference psycopg3 adapter
 
@@ -1270,6 +1298,14 @@ just check           # fmt + lint + typecheck + unit tests
 just test-all        # full suite including integration (requires Docker)
 just pg-psql         # open psql against the test container
 ```
+
+To run the integration tests against your own database instead, set
+`CYGNET_TEST_DSN` (the `justfile` loads a `.env` file; copy
+`.env.example` to `.env`). It must be URL form,
+`postgresql://user:password@host:port/dbname`: asyncpg rejects
+keyword/value DSNs (`host=… dbname=…`), so the asyncpg tests would fail
+even though psycopg accepts them. Integration tests are skipped when it is
+unset.
 
 The checked-in `.python-version` pins local runs to Python 3.12, the
 `requires-python` floor, so `uv run` matches a CI interpreter even when a

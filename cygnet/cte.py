@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .ident import check_identifier_input
+from .proxy import ColumnProxy, check_reserved_names
 
 
 # _PseudoField stands in for FieldMeta.  It is intentionally *not* the
@@ -107,8 +108,6 @@ def _validated_columns(
         if name in seen:
             raise ValueError(f"{label}: duplicate column name {name!r}{hint}")
         seen.add(name)
-    from .proxy import check_reserved_names
-
     try:
         check_reserved_names(label, names, type(owner), instance_attrs)
     except ValueError as exc:
@@ -171,16 +170,12 @@ class CTE:
         # checks `if jt._alias:` works against a CTE without crashing.
         # CTEs don't currently support .AS() — the WITH name is the alias.
         self._alias: str | None = None
-        # Stamp ColumnProxy-like attributes so `cte.id == 5` works.  The
-        # import is local only by habit: nothing in proxy → predicate →
-        # expression imports cte, so there is no cycle to avoid.
+        # Stamp ColumnProxy-like attributes so `cte.id == 5` works.
         # Why setattr instead of __getattr__: stamping makes the column
         # set fixed at construction time and observable via dir(), and
         # avoids the cost of intercepting *every* attribute lookup.  The
         # cost is that a column may collide with the CTE's own attributes;
         # _validated_columns above rejects those names before stamping.
-        from .proxy import ColumnProxy
-
         for col in self._cols:
             field = _PseudoField(attr_name=col, column_name=col)
             # Duck-typing: ColumnProxy reads `_sql_name` off its table
@@ -208,7 +203,6 @@ class CTE:
             # Returned as given: _validated_columns must still see a bare
             # str to reject it, which list() here would hide.
             return columns
-        from .proxy import ColumnProxy
 
         # Bare SELECT(db).FROM(T): inherit the model's column names so
         # `WITH x AS (SELECT * FROM T) SELECT x.id FROM x` works.  JOINed
@@ -390,8 +384,6 @@ class RecursiveCTE:
         self.step: Any = None
         # Stamp column proxies just like CTE does; the same duck-typed
         # ColumnProxy(table=self, field=_PseudoField(...)) trick.
-        from .proxy import ColumnProxy
-
         for col in self._cols:
             field = _PseudoField(attr_name=col, column_name=col)
             setattr(self, col, ColumnProxy(self, field))

@@ -208,7 +208,10 @@ def lit(sql: str) -> Literal:
     rewrites ``$N`` placeholders into another style sees a ``lit()``
     payload too, so text like ``'$1'`` inside it may be rewritten.  Both
     reference adapters (PsycopgDB and AsyncpgDB) pass ``$N`` to the server
-    unchanged and are unaffected.
+    unchanged and are unaffected.  The same holds for rendered identifiers:
+    a column or table name may itself contain ``%`` or ``$N``
+    (``Column("pct%")``), and a placeholder-rewriting adapter must leave
+    those alone too.
     """
     return Literal(sql=sql)
 
