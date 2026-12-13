@@ -177,7 +177,8 @@ class DBAdapter(Protocol):
 
     Optional members (duck-typed via ``hasattr`` — not in the Protocol):
 
-    - ``async stream(sql, params) -> AsyncIterator[tuple]`` — yields
+    - ``stream(sql, params) -> AsyncIterator[tuple]`` — a plain method
+      returning an async iterator (an async generator works) that yields
       rows incrementally for memory-efficient large reads.  Without
       it, ``SelectBuilder.stream()`` raises TypeError.
     - ``async column_defaults(table_name) -> set[str]`` — return the
