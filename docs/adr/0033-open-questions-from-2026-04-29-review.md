@@ -30,3 +30,7 @@ type the surface that `TableProxy`, `CTE`, `RecursiveCTE` and `Lateral` share, a
 ## Addendum (2026-12-12), continued
 
 OQ3 is resolved by removing the problem: `PsycopgDB` now uses `AsyncRawCursor` and no longer rewrites `$N` to `%s` by regex, so `lit()` text is no longer scanned for placeholders (ADR 0016 addendum). OQ2 remains open; the record's status stays Proposed for that reason.
+
+## Addendum (2026-12-12), review file
+
+The local copy of `docs/reviews/review-20260429-175335.md` has been deleted. Every finding in it was resolved in code or accepted as a documented tradeoff, and GitHub issues are now the canonical tracker. The file remains in git history: `git show fc17756^:docs/reviews/review-20260429-175335.md`.
