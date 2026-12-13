@@ -61,12 +61,23 @@ class JTicket:
     updated_by: Annotated[int | None, cygnet.ForeignKey(JMember)]
 
 
+# The same physical js_node, schema-qualified: temp tables live in pg_temp,
+# so no extra schema is needed to exercise a qualified name (#92, #93).
+@dataclasses.dataclass
+@cygnet.table("pg_temp.js_node")
+class QNode:
+    id: Annotated[int, DBKey]
+    parent_id: Annotated[int | None, cygnet.ForeignKey(JNode)]
+    label: str
+
+
 TA = cygnet.Table(JA)
 TB = cygnet.Table(JB)
 TC = cygnet.Table(JC)
 NodeT = cygnet.Table(JNode)
 MemberT = cygnet.Table(JMember)
 TicketT = cygnet.Table(JTicket)
+QNodeT = cygnet.Table(QNode)
 
 
 @pytest.fixture(scope="module")
@@ -168,3 +179,18 @@ class TestFollowAutoAlias:
             (JTicket(1, 1, 2), JMember(1, "ann"), JMember(2, "bob")),
             (JTicket(2, 2, None), JMember(2, "bob"), None),
         ]
+
+
+class TestSchemaQualifiedReferenceNames:
+    async def test_for_update_of_schema_qualified_table(self, db):
+        rows = await (
+            cygnet.SELECT(db).FROM(QNodeT).WHERE(QNodeT.id == 1).FOR_UPDATE(of=QNodeT)
+        )
+        assert rows == [QNode(1, None, "root")]
+
+    async def test_follow_to_unqualified_namesake_is_aliased(self, db):
+        # Without the alias PG rejects js_node as specified more than once.
+        rows = await (
+            cygnet.SELECT(db).FROM(QNodeT).FOLLOW(QNodeT.parent_id).ORDER_BY(QNodeT.id)
+        )
+        assert rows == [(QNode(2, 1, "child"), JNode(1, None, "root"))]

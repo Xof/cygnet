@@ -9,9 +9,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Annotated
+
 import pytest
 
 import cygnet
+from cygnet.annotations import DBKey
 from tests.conftest import AccountTable, FakeDB, LogTable
 
 
@@ -247,3 +251,32 @@ class TestLockOfValidation:
             .FOR_UPDATE(of=AccountTable)
         ).sql()
         assert "FOR UPDATE OF accounts" in sql
+
+
+# --- #92: OF emits PG's reference name, never a schema-qualified one --------
+
+
+@dataclasses.dataclass
+@cygnet.table("audit.nodes")
+class AuditNode:
+    id: Annotated[int, DBKey]
+
+
+AuditNodeTable = cygnet.Table(AuditNode)
+
+
+class TestLockOfReferenceName:
+    def test_schema_qualified_table_emits_bare_name(self):
+        # PG: "FOR UPDATE must specify unqualified relation names".
+        sql, _ = (
+            cygnet.SELECT(FakeDB())
+            .FROM(AuditNodeTable)
+            .FOR_UPDATE(of=AuditNodeTable)
+            .sql()
+        )
+        assert sql == "SELECT audit.nodes.id FROM audit.nodes FOR UPDATE OF nodes"
+
+    def test_aliased_schema_qualified_table_emits_alias(self):
+        a = AuditNodeTable.AS("n")
+        sql, _ = cygnet.SELECT(FakeDB()).FROM(a).FOR_SHARE(of=a).sql()
+        assert sql.endswith("FROM audit.nodes AS n FOR SHARE OF n")
