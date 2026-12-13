@@ -26,7 +26,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Generator, Sequence
 from dataclasses import dataclass, field, replace
 
 # typing.Literal is needed for the _OnConflictSpec.action annotation; aliased
@@ -140,12 +140,31 @@ def _check_dml_target(arg: Any, where: str) -> None:
     raise TypeError(f"{where} expects a TableProxy, got {type(arg).__name__}: {arg!r}")
 
 
-def _check_ctes(ctes: tuple[Any, ...], where: str) -> None:
+def _pg_fold(name: str) -> str:
+    """Fold a CTE name the way PG folds an unquoted identifier.
+
+    CTE names are emitted unquoted (ADR 0039), so PG lowercases them, but
+    only ASCII letters: the names 'É' and 'é' stay distinct.  Python's
+    str.lower() would fold them too and wrongly report a duplicate.
+    """
+    return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in name)
+
+
+def _check_ctes(
+    ctes: tuple[Any, ...], where: str, existing: Sequence[CTE | RecursiveCTE] = ()
+) -> None:
     """Validate WITH() arguments up front (#68.4).
 
     Without this, a SelectBuilder or TableProxy passed by mistake fails as
     an AttributeError at render time, and a Lateral would be rendered as a
     plain CTE whose correlated references PG cannot resolve.
+
+    Scope: this checks the WITH list only: each argument's type, the
+    Lateral refusal, and name collisions between `existing` (CTEs already
+    on the statement) and `ctes`.  A repeated name is a PG DuplicateAlias,
+    so it is refused here.  It does not check that a name used in FROM,
+    JOIN or inner SQL resolves to a CTE, or that a CTE is referenced at
+    all; PG reports those at execution.
     """
     for c in ctes:
         if isinstance(c, CTE | RecursiveCTE) and not isinstance(c, Lateral):
@@ -163,6 +182,33 @@ def _check_ctes(ctes: tuple[Any, ...], where: str) -> None:
         raise TypeError(
             f"{where} expects a CTE from cygnet.cte() / cygnet.recursive_cte(), "
             f"got {type(c).__name__}: {c!r}"
+        )
+    # `existing` was validated when it was added, so any repeat involves a
+    # new entry; the scan covers chained WITH() calls as well as one call.
+    seen: set[str] = set()
+    for c in (*existing, *ctes):
+        key = _pg_fold(c._name)
+        if key in seen:
+            raise ValueError(
+                f"{where}: CTE name {c._name!r} is defined more than once; "
+                f"PG rejects a repeated WITH name"
+            )
+        seen.add(key)
+
+
+def _reject_outer_lateral(arg: Any, where: str) -> None:
+    """Refuse a Lateral on the nullable side of a RIGHT or FULL join.
+
+    PG allows a LATERAL reference only under an INNER or LEFT join.
+    Cygnet cannot tell whether a given Lateral's subquery references the
+    FROM side, so every Lateral is refused here, though PG would accept an
+    uncorrelated one.  A CTE is still accepted.
+    """
+    if isinstance(arg, Lateral):
+        raise TypeError(
+            f"{where} does not accept a Lateral ({arg._name!r}); PG allows a "
+            f"LATERAL reference only under INNER or LEFT JOIN. Use "
+            f"LEFT_JOIN_LATERAL, or cygnet.cte() if the subquery is uncorrelated"
         )
 
 
@@ -291,7 +337,7 @@ class SelectBuilder(_Builder):
             .WITH(active, recent)
             .WITH(active).WITH(recent)
         """
-        _check_ctes(ctes, "WITH")
+        _check_ctes(ctes, "WITH", self._ctes)
         self._ctes.extend(ctes)
         return self
 
@@ -333,6 +379,7 @@ class SelectBuilder(_Builder):
         JOIN, the FROM table and earlier joins alike, can come back None.
         """
         _check_table_source(table, "RIGHT_JOIN")
+        _reject_outer_lateral(table, "RIGHT_JOIN")
         self._joins.append(("RIGHT", table, ON))
         return self
 
@@ -347,6 +394,7 @@ class SelectBuilder(_Builder):
         and earlier joins alike, can come back None.
         """
         _check_table_source(table, "FULL_JOIN")
+        _reject_outer_lateral(table, "FULL_JOIN")
         self._joins.append(("FULL", table, ON))
         return self
 
@@ -596,6 +644,16 @@ class SelectBuilder(_Builder):
             of_tuple = (of,)
         for t in of_tuple:
             _check_table_source(t, "FOR_UPDATE/FOR_SHARE OF")
+            # PG refuses a row lock on a WITH query ("FOR UPDATE cannot be
+            # applied to a WITH query"), whether the CTE is the FROM source
+            # or joined.  A Lateral is a subquery, not a WITH query, and PG
+            # accepts it in OF, so it passes.
+            if isinstance(t, CTE | RecursiveCTE) and not isinstance(t, Lateral):
+                raise TypeError(
+                    f"FOR_UPDATE/FOR_SHARE OF cannot name a CTE ({t._name!r}): "
+                    f"PG rejects row locks on a WITH query; lock the base table "
+                    f"inside the CTE's own SELECT instead"
+                )
         self._lock = _LockClause(
             mode=mode, of=of_tuple, nowait=nowait, skip_locked=skip_locked
         )
@@ -1121,7 +1179,7 @@ class UpdateBuilder(_Builder):
         """Prefix CTEs onto this UPDATE (`WITH name AS (…) UPDATE …`),
         typically to read SET values from one via `.FROM(cte)`.  Calls
         accumulate, as on SELECT."""
-        _check_ctes(ctes, "UPDATE … WITH")
+        _check_ctes(ctes, "UPDATE … WITH", self._ctes)
         self._ctes.extend(ctes)
         return self
 
@@ -1206,7 +1264,7 @@ class DeleteBuilder(_Builder):
         """Prefix CTEs onto this DELETE (`WITH name AS (…) DELETE …`),
         typically to filter through one via `.USING(cte)`.  Calls
         accumulate, as on SELECT."""
-        _check_ctes(ctes, "DELETE … WITH")
+        _check_ctes(ctes, "DELETE … WITH", self._ctes)
         self._ctes.extend(ctes)
         return self
 

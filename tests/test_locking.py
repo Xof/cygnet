@@ -185,6 +185,41 @@ class TestLockOfValidation:
     execution; reject it client-side, consistent with the nowait/skip_locked
     guard."""
 
+    @pytest.mark.parametrize("verb", ["FOR_UPDATE", "FOR_SHARE"])
+    async def test_of_cte_rejected(self, verb):
+        """PG raises "FOR UPDATE cannot be applied to a WITH query" for a
+        CTE named in OF, whether it is the FROM source or a joined one."""
+        db = FakeDB(rows=[])
+        c = cygnet.cte("c", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        with pytest.raises(TypeError, match="cannot name a CTE"):
+            getattr(cygnet.SELECT(db, c.id).FROM(c), verb)(of=c)
+        with pytest.raises(TypeError, match="cannot name a CTE"):
+            getattr(
+                cygnet.SELECT(db, AccountTable.id)
+                .FROM(AccountTable)
+                .JOIN(c, ON=AccountTable.id == c.id),
+                verb,
+            )(of=[AccountTable, c])
+
+    async def test_of_lateral_accepted(self):
+        """PG accepts OF naming a LATERAL subquery (it is not a WITH
+        query), so the CTE rejection must not catch Lateral."""
+        db = FakeDB(rows=[])
+        recent = cygnet.lateral(
+            "recent",
+            cygnet.SELECT(db, LogTable.message)
+            .FROM(LogTable)
+            .WHERE(LogTable.account_id == AccountTable.id),
+            columns=["message"],
+        )
+        sql, _ = (
+            cygnet.SELECT(db, AccountTable.name, recent.message)
+            .FROM(AccountTable)
+            .JOIN_LATERAL(recent, ON=cygnet.lit(True))
+            .FOR_UPDATE(of=recent)
+        ).sql()
+        assert sql.endswith("FOR UPDATE OF recent")
+
     async def test_of_unjoined_table_raises(self):
         db = FakeDB(rows=[])
         with pytest.raises(ValueError, match="not the FROM table or a joined table"):

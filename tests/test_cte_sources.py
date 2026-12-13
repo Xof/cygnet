@@ -503,6 +503,61 @@ class TestWithValidation:
             cygnet.SELECT(db).WITH(_recent_lateral(db, ["total"]))
 
 
+class TestWithDuplicateNames:
+    """WITH names are compared the way PG folds unquoted identifiers (ASCII
+    only), across one WITH call and across chained calls: PG raises
+    DuplicateAlias for any repeat, so Cygnet refuses it at build time."""
+
+    async def test_same_name_in_one_call_rejected(self):
+        db = FakeDB(rows=[])
+        a = cygnet.cte("a", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        b = cygnet.cte("a", cygnet.SELECT(db, LogTable.id).FROM(LogTable))
+        with pytest.raises(ValueError, match="'a' is defined more than once"):
+            cygnet.SELECT(db).WITH(a, b)
+
+    async def test_same_name_across_chained_with_rejected(self):
+        db = FakeDB(rows=[])
+        a = cygnet.cte("a", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        with pytest.raises(ValueError, match="'a' is defined more than once"):
+            cygnet.SELECT(db).WITH(a).WITH(a)
+
+    async def test_ascii_case_folded_names_rejected(self):
+        db = FakeDB(rows=[])
+        upper = cygnet.cte("C", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        lower = cygnet.cte("c", cygnet.SELECT(db, LogTable.id).FROM(LogTable))
+        with pytest.raises(ValueError, match="defined more than once"):
+            cygnet.SELECT(db).WITH(upper, lower)
+
+    async def test_recursive_and_regular_same_name_rejected(self):
+        db = FakeDB(rows=[])
+        rec = cygnet.recursive_cte("n", columns=["v"])
+        rec.anchor = cygnet.SELECT(db, cygnet.lit("1"))
+        rec.step = cygnet.SELECT(db, rec.v + 1).FROM(rec).WHERE(rec.v < 3)
+        reg = cygnet.cte("n", cygnet.SELECT(db, LogTable.id).FROM(LogTable))
+        with pytest.raises(ValueError, match="'n' is defined more than once"):
+            cygnet.SELECT(db).WITH(rec, reg)
+
+    async def test_non_ascii_names_are_not_folded(self):
+        """PG keeps 'É' and 'é' distinct when unquoted, so they must not
+        be treated as duplicates."""
+        db = FakeDB(rows=[])
+        upper = cygnet.cte("É", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        lower = cygnet.cte("é", cygnet.SELECT(db, LogTable.id).FROM(LogTable))
+        cygnet.SELECT(db).WITH(upper, lower)
+
+    async def test_update_duplicate_rejected(self):
+        db = FakeDB(rows=[])
+        a = cygnet.cte("a", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        with pytest.raises(ValueError, match="'a' is defined more than once"):
+            cygnet.UPDATE(db).SET(AccountTable, name="x").WITH(a).WITH(a)
+
+    async def test_delete_duplicate_rejected(self):
+        db = FakeDB(rows=[])
+        a = cygnet.cte("a", cygnet.SELECT(db, AccountTable.id).FROM(AccountTable))
+        with pytest.raises(ValueError, match="'a' is defined more than once"):
+            cygnet.DELETE(db).FROM(AccountTable).WITH(a, a)
+
+
 class TestRecursiveUnion:
     """#68.5: union=True selects the cycle-terminating UNION form."""
 
