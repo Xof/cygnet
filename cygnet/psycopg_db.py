@@ -26,7 +26,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator
+import weakref
+from collections.abc import AsyncGenerator
 from typing import Any, cast
 
 try:
@@ -54,6 +55,47 @@ from cygnet._commit import COMMIT_ROLLED_BACK_MESSAGE, is_commit_statement
 # enough because savepoint names only need to be distinct within one
 # server transaction.
 _stream_savepoint_ids = itertools.count(1)
+
+_Row = tuple[Any, ...]
+
+
+class _ConnStreams:
+    """Open-stream state shared by every PsycopgDB over one connection.
+
+    psycopg's lock belongs to the connection, so the state that guards it
+    must too: kept per wrapper, a second PsycopgDB over the same connection
+    could not see the first one's stream and blocked on the lock (#126.3).
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        # Recreated per open period rather than once here so it binds to
+        # whichever event loop the stream runs on.
+        self.closed = asyncio.Event()
+        # The open streams themselves, for aclose_streams().  Weak, so a
+        # stream abandoned with a bare break can still be finalized.
+        self.generators: weakref.WeakSet[AsyncGenerator[_Row, None]] = weakref.WeakSet()
+
+    # The generator registers itself through these rather than holding a
+    # local reference, which would keep its own frame alive in a cycle.  The
+    # weak reference is already dead when the asyncgen finalizer closes a
+    # stream abandoned with a bare break (CPython clears weak references
+    # before finalizing); the WeakSet has dropped it by then.
+    def add(self, ref: weakref.ref[AsyncGenerator[_Row, None]]) -> None:
+        gen = ref()
+        if gen is not None:  # pragma: no branch — the running caller holds it
+            self.generators.add(gen)
+
+    def discard(self, ref: weakref.ref[AsyncGenerator[_Row, None]]) -> None:
+        gen = ref()
+        if gen is not None:
+            self.generators.discard(gen)
+
+
+# Keyed weakly so the state goes away with the connection.
+_conn_streams: weakref.WeakKeyDictionary[Any, _ConnStreams] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 class PsycopgDB:
@@ -94,7 +136,14 @@ class PsycopgDB:
     (default 5; ``None`` waits indefinitely) for it to close, then raises
     RuntimeError.  The wait lets a stream abandoned with a bare ``break``
     finish its garbage-collector cleanup; a stream the caller still holds
-    must be closed with ``contextlib.aclosing()`` or exhausted.
+    must be closed with ``contextlib.aclosing()`` or exhausted, or by
+    ``aclose_streams()``.  Open streams are tracked per connection, so
+    every PsycopgDB over the same connection waits for them.
+
+    psycopg's connection ``async with`` commits or rolls back on exit,
+    which needs the lock an open stream holds: close every stream (or call
+    ``aclose_streams()``) before the connection's ``async with`` ends,
+    or the exit hangs.
     """
 
     def __init__(
@@ -121,24 +170,46 @@ class PsycopgDB:
         self._transaction_task: Any = None
         # Open-stream tracking (#112): without it, a statement issued while
         # a stream is still open blocks on psycopg's connection lock forever.
-        # The event is created per open period rather than once here so it
-        # binds to whichever event loop the stream runs on.
+        # The state itself is per connection (#126.3); see _ConnStreams.
         self._stream_wait_timeout = stream_wait_timeout
-        self._open_streams = 0
-        self._streams_closed = asyncio.Event()
+        self._streams = _conn_streams.setdefault(conn, _ConnStreams())
+
+    async def aclose_streams(self) -> None:
+        """Close every open stream on this adapter's connection.
+
+        Covers streams opened through any PsycopgDB over the same
+        connection, not just this one: the connection lock is shared, and
+        releasing it is the point.  Each stream is closed as by
+        ``aclose()``, so its savepoint cleanup runs.  Call it before the
+        connection's ``async with`` exits when a stream may still be held;
+        psycopg's commit/rollback on exit would otherwise wait for the lock
+        forever.  A stream that has not started yet holds nothing and is
+        left alone.  If closing a stream raises, the rest are still closed
+        and the first error is re-raised.
+        """
+        first_error: Exception | None = None
+        for gen in list(self._streams.generators):
+            try:
+                await gen.aclose()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     async def _wait_for_open_streams(self) -> None:
         # Waiting rather than raising at once keeps the supported bare-break
         # path working: its stream is closed by the asyncgen finalizer, which
         # may not have run yet when the caller's next statement arrives.
-        if not self._open_streams:
+        streams = self._streams
+        if not streams.count:
             return
         try:
             async with asyncio.timeout(self._stream_wait_timeout):
                 # Re-checked in a loop: another stream may open between this
                 # one closing and this task resuming.
-                while self._open_streams:
-                    await self._streams_closed.wait()
+                while streams.count:
+                    await streams.closed.wait()
         except TimeoutError:
             raise RuntimeError(
                 "a stream() on this connection is still open; close it with "
@@ -184,9 +255,25 @@ class PsycopgDB:
                 return None
             return await cur.fetchone()
 
-    async def stream(
+    def stream(
         self, sql: str, params: list[Any] | None = None
-    ) -> AsyncIterator[tuple[Any, ...]]:
+    ) -> AsyncGenerator[_Row, None]:
+        # A plain function around the generator so the generator can be
+        # handed a reference to itself, for aclose_streams() to find.  The
+        # reference is weak: a strong one would be a cycle, and a stream
+        # abandoned with a bare break would wait for the cycle collector
+        # instead of being finalized as soon as it is dropped.
+        ref: list[weakref.ref[AsyncGenerator[_Row, None]]] = []
+        gen = self._stream(sql, params, ref)
+        ref.append(weakref.ref(gen))
+        return gen
+
+    async def _stream(
+        self,
+        sql: str,
+        params: list[Any] | None,
+        ref: list[weakref.ref[AsyncGenerator[_Row, None]]],
+    ) -> AsyncGenerator[_Row, None]:
         # cursor.stream() uses libpq single-row mode: rows arrive as the
         # server produces them, and no transaction is required.  Stopping
         # early makes psycopg cancel the query; inside a transaction that
@@ -211,12 +298,14 @@ class PsycopgDB:
                 # cleanup waits for the GC finalizer and can run after the
                 # caller's next statement.
                 rows = cast(
-                    AsyncGenerator[tuple[Any, ...], None],
+                    AsyncGenerator[_Row, None],
                     cur.stream(sql, params or []),
                 )
-                if not self._open_streams:
-                    self._streams_closed = asyncio.Event()
-                self._open_streams += 1
+                streams = self._streams
+                if not streams.count:
+                    streams.closed = asyncio.Event()
+                streams.count += 1
+                streams.add(ref[0])
                 try:
                     async for row in rows:
                         yield row
@@ -228,9 +317,10 @@ class PsycopgDB:
                     try:
                         await rows.aclose()
                     finally:
-                        self._open_streams -= 1
-                        if not self._open_streams:
-                            self._streams_closed.set()
+                        streams.discard(ref[0])
+                        streams.count -= 1
+                        if not streams.count:
+                            streams.closed.set()
         except BaseException as exc:
             if savepoint is not None:
                 await self._end_stream_savepoint(savepoint, exc)

@@ -63,3 +63,37 @@ The guard lives in the adapter, not in the `DBAdapter` protocol (ADR 0018):
 - The open-stream event is recreated per open period so it binds to whichever
   event loop the stream runs on.
 - `AsyncpgDB` has no `stream` and is unaffected.
+
+## Addendum (2026-12-12)
+
+Two gaps in the decision above closed in #126.
+
+**Open-stream state is per connection, not per adapter.** The count, the
+event and the set of open streams now live in a module-level
+`WeakKeyDictionary` keyed by the psycopg connection, so every `PsycopgDB`
+over one connection shares them. The lock being guarded is the connection's;
+with per-adapter state, a second `PsycopgDB` over the same connection did not
+see the first one's stream and its statement blocked on the lock forever. The
+Consequences bullet saying another adapter on the same connection does not
+wait is narrowed accordingly: any `PsycopgDB` waits; only statements issued
+through psycopg's own API (or a non-`PsycopgDB` adapter) do not.
+
+**`PsycopgDB.aclose_streams()` closes every open stream on the connection.**
+psycopg 3.3's `AsyncConnection.__aexit__` calls `commit()` on normal exit and
+`rollback()` on an exception, and both take the connection lock, so a held,
+unclosed stream made leaving the connection's `async with` hang; the wait
+above does not help, because those calls do not go through the adapter. The
+new method closes each open stream as `aclose()` would, so savepoint cleanup
+still runs. It closes the streams of every adapter over the connection, not
+only its own, because releasing the shared lock is what unblocks the exit. A
+stream that has not started holds nothing and is left alone. If one close
+raises, the rest are still closed and the first error is re-raised. Callers
+must close their streams, or call this, before the connection's `async with`
+ends; this is documented, not enforced, since the adapter does not own the
+connection's lifetime.
+
+To find its own generator, `stream()` is now a plain method returning the
+async generator, which registers itself through a weak reference once it
+holds the connection. A strong self-reference would be a cycle and would
+postpone the asyncgen finalizer that the bare-`break` path depends on until
+the cycle collector runs.

@@ -261,13 +261,67 @@ class TestStreamLifecycle:
         stream used to wait on psycopg's connection lock forever (#112.a)."""
         async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as c:
             db = PsycopgDB(c, stream_wait_timeout=0.2)
-            # The outer timeout turns a regression back into a hang into a
-            # failure.
-            async with asyncio.timeout(30), cygnet.transaction(db) as tx:
+            async with cygnet.transaction(db) as tx:
                 held = tx.stream(f"SELECT generate_series(1, {BIG})")
-                assert await anext(held) == (1,)
-                with pytest.raises(RuntimeError, match="aclosing"):
-                    await tx.execute("SELECT 1")
-                await held.aclose()
+                # The timeout turns a regression back into a hang into a
+                # failure.  It sits inside the transaction, and the stream is
+                # closed in the finally, because a timeout fires only once:
+                # outside, its cancel would land in the blocked statement and
+                # the transaction's ROLLBACK would then block on the same
+                # connection lock with nothing left to cancel it (#126.2).
+                try:
+                    async with asyncio.timeout(30):
+                        assert await anext(held) == (1,)
+                        with pytest.raises(RuntimeError, match="aclosing"):
+                            await tx.execute("SELECT 1")
+                finally:
+                    await held.aclose()
                 assert await tx.execute("SELECT 1") == [(1,)]
             assert c.info.transaction_status == TransactionStatus.IDLE
+
+    @pytest.mark.parametrize("raise_inside", [False, True])
+    async def test_aclose_streams_lets_the_connection_exit(self, raise_inside):
+        """psycopg's connection `async with` commits (or rolls back) on
+        exit under the connection lock, which a held stream owns; without
+        aclose_streams() the exit hung (#126.1)."""
+
+        class Boom(Exception):
+            pass
+
+        # A timeout fires only once, but here a single cancel is enough: it
+        # lands in psycopg's commit/rollback and nothing else takes the lock.
+        async with asyncio.timeout(30):
+            try:
+                async with await psycopg.AsyncConnection.connect(
+                    DSN, autocommit=True
+                ) as c:
+                    db = PsycopgDB(c)
+                    held = db.stream(f"SELECT generate_series(1, {BIG})")
+                    assert await anext(held) == (1,)
+                    await db.aclose_streams()
+                    if raise_inside:
+                        raise Boom
+            except Boom:
+                pass
+        assert c.closed
+        with pytest.raises(StopAsyncIteration):
+            await anext(held)
+
+    async def test_second_wrapper_waits_for_first_wrappers_stream(self):
+        """Open-stream state is per connection: a second PsycopgDB over the
+        same connection used to block on the lock forever (#126.3)."""
+        async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as c:
+            a = PsycopgDB(c, stream_wait_timeout=0.2)
+            b = PsycopgDB(c, stream_wait_timeout=0.2)
+            held = a.stream(f"SELECT generate_series(1, {BIG})")
+            # Inside the connection block with the stream closed in the
+            # finally, for the same reason as in the held-stream test above.
+            try:
+                async with asyncio.timeout(30):
+                    assert await anext(held) == (1,)
+                    with pytest.raises(RuntimeError, match="aclosing"):
+                        await b.execute("SELECT 1")
+                    await b.aclose_streams()
+                    assert await b.execute("SELECT 1") == [(1,)]
+            finally:
+                await held.aclose()
