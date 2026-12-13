@@ -889,11 +889,13 @@ class SelectBuilder(_Builder):
         wrap the loop in `contextlib.aclosing(...)` so the adapter's
         cleanup runs before your next statement.  Inside a transaction this
         is required, not advice: a bare `break` leaves cleanup to garbage
-        collection, which can run it late, surface "Task exception was
-        never retrieved", or leave the connection locked.  If that late
-        cleanup aborts an enclosing transaction, PsycopgDB raises at COMMIT
-        rather than losing the transaction's writes silently.  Exhausting
-        the stream also runs the cleanup.
+        collection, which runs it in a separate task, so an error there
+        surfaces only as "Task exception was never retrieved".  PsycopgDB
+        makes the next statement wait for that cleanup (up to its
+        `stream_wait_timeout`, then RuntimeError), and if the enclosing
+        transaction ends up aborted anyway it raises at COMMIT rather than
+        losing the transaction's writes silently.  Exhausting the stream
+        also runs the cleanup.
         """
         return Executor(self._db).stream_select(self)
 
