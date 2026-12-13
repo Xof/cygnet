@@ -98,6 +98,17 @@ class TestEmptyColumnListSingleRow:
         with pytest.raises(ValueError, match="cannot combine SELECT"):
             b.SELECT(cygnet.SELECT(db, WT.id).FROM(WT))
 
+    def test_values_none_positional_raises_type_error(self):
+        # VALUES(None) used to share the argument-less path and insert an
+        # all-default row; an explicit None is a None object passed by
+        # mistake, so it must raise rather than mean DEFAULT VALUES (#97).
+        with pytest.raises(TypeError, match=r"VALUES\(None\)"):
+            cygnet.INSERT(FakeDB()).INTO(WT).VALUES(None)
+
+    def test_values_none_keyword_raises_type_error(self):
+        with pytest.raises(TypeError, match=r"VALUES\(None\)"):
+            cygnet.INSERT(FakeDB()).INTO(WT).VALUES(obj=None)
+
     async def test_insert_without_value_source_raises_on_await(self):
         db = FakeDB(rows=[(1,)])
         with pytest.raises(ValueError, match="VALUES / BULK_VALUES / SELECT"):
