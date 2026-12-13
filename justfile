@@ -45,6 +45,11 @@ fmt-check:
 typecheck:
     uv run mypy cygnet
 
+# bench/ needs the bench dependency group to resolve its imports; `--group`
+# installs it on demand so this works without `just bootstrap-bench`.
+typecheck-bench:
+    uv run --group bench mypy bench
+
 # ── Tests ─────────────────────────────────────────────────────────────────────
 
 # Unit + builder + mapping tests (no database required)
@@ -64,8 +69,8 @@ test-all: pg-up
     export CYGNET_TEST_DSN="postgresql://cygnet:cygnet@localhost:5555/cygnet_test"
     {{ pytest }} tests/ -v --cov=cygnet --cov-report=term-missing
 
-# Full pre-push check: fmt, lint, types, unit tests
-check: fmt-check lint typecheck test
+# Full pre-push check: fmt, lint, types (library + bench), unit tests
+check: fmt-check lint typecheck typecheck-bench test
 
 # ── Benchmarks ────────────────────────────────────────────────────────────────
 # Bench dependencies live in the `bench` dependency group so regular dev installs

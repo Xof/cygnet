@@ -55,3 +55,32 @@ def test_bench_baseline_is_looked_up_by_artifact_not_latest_main_run() -> None:
 def test_bench_compare_header_does_not_claim_pull_request_events() -> None:
     header = (ROOT / "bench" / "_compare.py").read_text().split("from __future__")[0]
     assert "pull_request" not in header
+
+
+def test_bench_is_type_checked_in_ci_and_justfile() -> None:
+    # bench/ drifted to ~200 mypy errors while nothing checked it.  CI must
+    # install the bench group (its imports are unresolvable without it) and
+    # run mypy over bench; the justfile mirrors it and `check` includes it.
+    unit = CI.split("  unit:")[1].split("  integration:")[0]
+    assert "uv sync --locked --group dev --group bench" in unit
+    assert "uv run mypy bench" in unit
+    assert "uv run --group bench mypy bench" in JUSTFILE
+    check_line = next(
+        line for line in JUSTFILE.splitlines() if line.startswith("check:")
+    )
+    assert "typecheck-bench" in check_line
+
+
+def test_bench_mypy_relaxation_is_scoped_to_bench_only() -> None:
+    # The library must stay fully strict: the relaxation lives in an override
+    # for bench.* and must not become a blanket ignore_errors.
+    mypy = PYPROJECT["tool"]["mypy"]
+    assert mypy["strict"] is True
+    assert "ignore_errors" not in mypy
+    overrides = {
+        tuple(o["module"]) if isinstance(o["module"], list) else (o["module"],): o
+        for o in mypy["overrides"]
+    }
+    bench = overrides[("bench.*",)]
+    assert not bench.get("ignore_errors", False)
+    assert bench["disallow_untyped_defs"] is False

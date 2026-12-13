@@ -127,3 +127,27 @@ select = ["E", "F", "I", "UP"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
+
+# bench/ is a script-and-fixture tree, not shipped API: its tests are
+# unannotated by convention, and it leans on the runtime column proxy
+# (Model.col via TableProxy) that the library's own typing deliberately does
+# not model.  It is type-checked so real mistakes (wrong call shapes, missing
+# names) still surface, but with the annotation-completeness and
+# Any-propagation strictness of strict mode relaxed.  The library itself
+# (cygnet/) stays fully strict.
+[[tool.mypy.overrides]]
+module = "bench.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+disallow_any_generics = false
+disallow_subclassing_any = false
+warn_return_any = false
+# attr-defined: column access on TableProxy[Model]; arg-type: fixtures build
+# unsaved rows with id=None.
+disable_error_code = ["attr-defined", "arg-type"]
+
+# Django is a comparison-benchmark dependency shipped without stubs.
+[[tool.mypy.overrides]]
+module = ["django", "django.*"]
+ignore_missing_imports = true
