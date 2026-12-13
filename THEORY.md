@@ -273,11 +273,14 @@ detail.
   `Record`→`tuple` at the adapter boundary, so the positional `row_builder` above runs
   unchanged; the rejected **Approach B** would be a `Record`-consuming codegen builder
   that skips the conversion entirely. The conversion is a fixed per-row tax, and the
-  measured shape is exactly what that predicts: asyncpg wins on writes and single-row
-  reads (nothing per-row to tax), goes flat around 100 rows, and turns into a *net
-  loss* on a 1000-row, two-objects-per-row JOIN. So asyncpg shipped as a first cut —
-  faster where it's faster, honest about where it isn't — with Approach B left as the
-  data-justified next step for multi-row-read-heavy workloads
+  early measurements showed the shape that predicts: asyncpg ahead on writes and
+  single-row reads (nothing per-row to tax), flat around 100 rows, and slower on a
+  1000-row, two-objects-per-row JOIN (~1.5× on the PostgreSQL 16 refresh). The later
+  PostgreSQL 18 refresh no longer shows that loss — the two Cygnet drivers are level
+  on the JOIN, inside its run-to-run spread, and the driver axis is close to flat
+  overall — so no net loss is claimed. The per-row cost is still the design
+  rationale: asyncpg shipped as a first cut, with Approach B left as the next step if
+  multi-row reads ever show that cost
   (`docs/specs/2026-06-23-asyncpg-adapter-design.md`, `…-results.md`). It also omits
   both optional protocol methods (`stream`, `column_defaults`); see "Where the bodies
   are buried".
@@ -471,7 +474,8 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   back via `RETURNING`. Don't reach for `AsyncpgDB` on a schema that leans on non-PK
   DEFAULTs without first implementing `column_defaults` (copy psycopg's). The per-row
   `Record`→`tuple` conversion (Approach A, above) is the other thing to keep in mind:
-  it is a net loss on large multi-row reads.
+  it is a fixed per-row cost that large multi-row reads would pay (the README's
+  benchmarks currently show no driver-level penalty on the 1000-row JOIN).
 
 ## Making common changes
 
