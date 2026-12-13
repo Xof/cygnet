@@ -48,6 +48,7 @@
 from __future__ import annotations
 
 import weakref
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -490,27 +491,39 @@ class Executor:
         # params list is threaded for protocol uniformity even though
         # locking takes no parameters.
         if b._lock is not None:
-            # S37: FOR UPDATE OF <table> must name the FROM table or a joined
-            # table.  PG raises "relation ... in FOR UPDATE is not found in the
-            # FROM clause" otherwise, and only at execution — reject it here for
-            # a clear error, consistent with the client-side nowait/skip_locked
-            # guard.  Match on _sql_name (the alias if aliased, else the quoted
-            # table name), the name column refs use; what OF itself emits is
-            # builders._reference_name.
+            # S37, #117: each OF target must name exactly one FROM/JOIN entry.
+            # Scope: this matches OF targets to FROM/JOIN entries by PG
+            # reference name (63-byte truncated); it does not model
+            # search_path.  That is the name OF emits (builders._reference_name)
+            # and the comparison FOLLOW uses, and PG resolves OF by it alone,
+            # so a proxy for another model with the same reference name names
+            # that entry and is accepted.  No match is a PG error, but only at
+            # execution.  Several matches (audit.nodes and nodes both occupy
+            # "nodes") are worse: PG 18 silently locks the first and leaves the
+            # rest unlocked.  Both are rejected here.
             if b._lock.of:
-                in_scope: set[str] = set()
+                # Function-local: builders imports executor (see note at top).
+                from .builders import _reference_key, _reference_name
+
+                sources = [jt for _kind, jt, _on in b._joins]
                 if b._table is not None:
-                    in_scope.add(b._table._sql_name)
-                for _kind, jt, _on in b._joins:
-                    name = getattr(jt, "_sql_name", None) or getattr(jt, "_name", None)
-                    if name is not None:
-                        in_scope.add(name)
+                    sources.append(b._table)
+                matches = Counter(_reference_key(_reference_name(s)) for s in sources)
                 for t in b._lock.of:
-                    if t._sql_name not in in_scope:
+                    ref = _reference_name(t)
+                    n = matches[_reference_key(ref)]
+                    if n == 0:
                         raise ValueError(
-                            f"FOR_UPDATE/FOR_SHARE OF references {t._sql_name!r}, "
-                            f"which is not the FROM table or a joined table in "
-                            f"this query"
+                            f"FOR_UPDATE/FOR_SHARE OF references {ref!r}, which "
+                            f"is not the FROM table or a joined table in this "
+                            f"query"
+                        )
+                    if n > 1:
+                        raise ValueError(
+                            f"FOR_UPDATE/FOR_SHARE OF references {ref!r}, which "
+                            f"matches {n} FROM/JOIN entries; PostgreSQL would "
+                            f"lock only the first.  Alias the others with "
+                            f".AS() so the reference name is unique"
                         )
             sql += " " + b._lock.render_sql(params)
 

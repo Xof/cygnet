@@ -495,9 +495,10 @@ class SelectBuilder(_Builder):
         ``nodes_parent_id``; reference its columns through an equally
         aliased proxy.
 
-        FOLLOW verifies that the FK column's table and the target are both in
-        FROM/JOIN, comparing by PG reference name truncated to 63 bytes; it
-        does not model search_path.
+        FOLLOW verifies that the FK column's table is in FROM/JOIN, and that
+        the target it adds does not clash with an entry already there
+        (aliasing it as above if it does), comparing by PG reference name
+        truncated to 63 bytes; it does not model search_path.
         """
         return self._follow("INNER", fk_column)
 
