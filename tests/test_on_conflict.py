@@ -452,3 +452,156 @@ class TestOnConflictResidualErrors:
                 .ON_CONFLICT(AccountTable.email)
                 .DO_UPDATE_FROM_EXCLUDED("name")
             )
+
+
+class TestDoUpdateWhere:
+    """#115: WHERE after DO_UPDATE / DO_UPDATE_FROM_EXCLUDED sets PG's
+    `ON CONFLICT ... DO UPDATE SET ... WHERE <cond>`; anywhere else on an
+    INSERT it keeps #91's TypeError."""
+
+    def test_where_after_do_update_renders_after_set(self):
+        sql, params = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT(AccountTable.email)
+            .DO_UPDATE(name="x")
+            .WHERE(AccountTable.name == "old")
+            .sql()
+        )
+        # WHERE params number after the SET params and the clause sits
+        # before RETURNING.
+        assert sql == (
+            "INSERT INTO accounts (name, email) VALUES ($1, $2) "
+            "ON CONFLICT (email) DO UPDATE SET name = $3 "
+            "WHERE (accounts.name = $4) RETURNING id"
+        )
+        assert params == ["n", "e", "x", "old"]
+
+    def test_where_after_expression_set_numbers_after_set(self):
+        sql, params = (
+            cygnet.INSERT(FakeDB())
+            .INTO(CounterTable)
+            .VALUES(Counter("a", 1))
+            .ON_CONFLICT(CounterTable.id)
+            .DO_UPDATE(hits=CounterTable.hits + 10)
+            .WHERE(CounterTable.hits < 100)
+            .sql()
+        )
+        assert sql == (
+            "INSERT INTO tk (id, hits) VALUES ($1, $2) "
+            "ON CONFLICT (id) DO UPDATE SET hits = tk.hits + $3 "
+            "WHERE (tk.hits < $4)"
+        )
+        assert params == ["a", 1, 10, 100]
+
+    def test_where_after_do_update_from_excluded(self):
+        sql, params = (
+            cygnet.INSERT(FakeDB())
+            .INTO(CounterTable)
+            .VALUES(Counter("a", 1))
+            .ON_CONFLICT(CounterTable.id)
+            .DO_UPDATE_FROM_EXCLUDED(CounterTable.hits)
+            .WHERE(CounterTable.hits < cygnet.lit("EXCLUDED.hits"))
+            .sql()
+        )
+        assert sql == (
+            "INSERT INTO tk (id, hits) VALUES ($1, $2) "
+            "ON CONFLICT (id) DO UPDATE SET hits = EXCLUDED.hits "
+            "WHERE (tk.hits < EXCLUDED.hits)"
+        )
+        assert params == ["a", 1]
+
+    def test_where_with_constraint_target(self):
+        sql, _ = (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+            .ON_CONFLICT_CONSTRAINT("uq_accounts_email")
+            .DO_UPDATE(name="x")
+            .WHERE(AccountTable.name == "old")
+            .sql()
+        )
+        assert (
+            "ON CONFLICT ON CONSTRAINT uq_accounts_email DO UPDATE SET name = $3 "
+            "WHERE (accounts.name = $4)"
+        ) in sql
+
+    async def test_skipped_update_returns_none(self):
+        # A false DO UPDATE WHERE skips the row, so RETURNING is empty; that
+        # is a normal ON CONFLICT outcome, not a driver fault.
+        db = FakeDB(rows=[])
+        acc = Account(id=None, name="n", email="e")
+        result = await (
+            cygnet.INSERT(db)
+            .INTO(AccountTable)
+            .VALUES(acc)
+            .ON_CONFLICT(AccountTable.email)
+            .DO_UPDATE(name="x")
+            .WHERE(AccountTable.name == "old")
+        )
+        assert result is None
+        assert acc.id is None
+
+    def _base(self):
+        return (
+            cygnet.INSERT(FakeDB())
+            .INTO(AccountTable)
+            .VALUES(Account(id=None, name="n", email="e"))
+        )
+
+    def test_where_without_on_conflict_keeps_91_error(self):
+        with pytest.raises(TypeError, match="INSERT has no WHERE"):
+            self._base().WHERE(AccountTable.id == 1)
+
+    def test_where_after_target_only_keeps_91_error(self):
+        b = self._base().ON_CONFLICT(AccountTable.email)
+        with pytest.raises(TypeError, match="INSERT has no WHERE"):
+            b.WHERE(AccountTable.id == 1)
+
+    def test_where_after_do_nothing_keeps_91_error(self):
+        b = self._base().ON_CONFLICT(AccountTable.email).DO_NOTHING()
+        with pytest.raises(TypeError, match="INSERT has no WHERE"):
+            b.WHERE(AccountTable.id == 1)
+
+    def test_where_after_shorthand_do_nothing_keeps_91_error(self):
+        b = self._base().ON_CONFLICT_DO_NOTHING()
+        with pytest.raises(TypeError, match="INSERT has no WHERE"):
+            b.WHERE(AccountTable.id == 1)
+
+    def test_second_where_raises(self):
+        b = (
+            self._base()
+            .ON_CONFLICT(AccountTable.email)
+            .DO_UPDATE(name="x")
+            .WHERE(AccountTable.name == "a")
+        )
+        with pytest.raises(ValueError, match="DO UPDATE WHERE already set"):
+            b.WHERE(AccountTable.name == "b")
+
+    def test_plain_value_rejected(self):
+        b = self._base().ON_CONFLICT(AccountTable.email).DO_UPDATE(name="x")
+        with pytest.raises(TypeError, match="DO UPDATE WHERE expects SQL"):
+            b.WHERE(True)  # type: ignore[arg-type]
+
+    def test_all_sentinel_rejected(self):
+        b = self._base().ON_CONFLICT(AccountTable.email).DO_UPDATE(name="x")
+        with pytest.raises(TypeError, match="DO UPDATE WHERE expects SQL"):
+            b.WHERE(cygnet.all)
+
+    def test_spec_rejects_update_where_without_update_action(self):
+        with pytest.raises(ValueError, match="requires DO_UPDATE"):
+            _OnConflictSpec(
+                target=(AccountTable.email,),
+                action="nothing",
+                update_where=AccountTable.name == "a",
+            )
+
+    def test_spec_rejects_non_renderable_update_where(self):
+        with pytest.raises(TypeError, match="DO UPDATE WHERE expects SQL"):
+            _OnConflictSpec(
+                target=(AccountTable.email,),
+                action="update",
+                set_kwargs={"name": "x"},
+                update_where=5,
+            )

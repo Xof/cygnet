@@ -33,7 +33,7 @@ from dataclasses import dataclass, field, replace
 # because cygnet.predicate.Literal (the SQL-literal renderable) shadows the
 # name otherwise.  Both genuinely belong in this file, so the alias is the
 # clean separation.
-from typing import Any, NoReturn
+from typing import Any
 from typing import Literal as TypeLiteral
 
 from .cte import CTE, Lateral, RecursiveCTE
@@ -300,8 +300,8 @@ class _Builder:
 
     # SelectBuilder, UpdateBuilder and DeleteBuilder override WHERE() to
     # refine the return type so chained calls preserve the concrete builder
-    # for IDE autocomplete and mypy.  InsertBuilder also overrides it, but
-    # to reject the call: INSERT has no WHERE clause.
+    # for IDE autocomplete and mypy.  InsertBuilder also overrides it, to
+    # reject the call except as the ON CONFLICT DO UPDATE condition (#115).
     def WHERE(self, predicate: SQLRenderable | _All) -> _Builder:
         # Multiple WHERE() calls are ANDed together in executor._render_where.
         # This is intentional: it lets callers conditionally chain filters
@@ -913,11 +913,12 @@ class SelectBuilder(_Builder):
 class _OnConflictSpec:
     """Validated PG ``ON CONFLICT`` specification.
 
-    Five orthogonal axes — only certain combinations are legal:
+    Six orthogonal axes — only certain combinations are legal:
       ``target`` / ``constraint``   conflict target (mutually exclusive)
       ``action``                    "nothing" or "update"
       ``set_kwargs``                ``DO UPDATE SET col = literal``
       ``excluded_cols``             ``DO UPDATE SET col = EXCLUDED.col``
+      ``update_where``              ``DO UPDATE SET ... WHERE <cond>`` (#115)
 
     Invariants enforced in ``__post_init__``:
       - ``target`` and ``constraint`` are mutually exclusive
@@ -925,6 +926,8 @@ class _OnConflictSpec:
         exactly one of ``set_kwargs`` / ``excluded_cols``
       - ``action="nothing"`` is legal with any target shape, including
         none (that's the ``ON_CONFLICT_DO_NOTHING()`` shorthand path)
+      - ``update_where`` requires ``action="update"`` (PG has no WHERE on
+        DO NOTHING) and must be a SQL expression
 
     Builder methods on ``InsertBuilder`` construct/update specs via
     ``dataclasses.replace`` — atomic from the spec's point of view, so
@@ -937,6 +940,7 @@ class _OnConflictSpec:
     action: TypeLiteral["nothing", "update"] | None = None
     set_kwargs: dict[str, Any] | None = None
     excluded_cols: tuple[ColumnProxy[Any], ...] | None = None
+    update_where: SQLRenderable | None = None
 
     def __post_init__(self) -> None:
         if self.target is not None and self.constraint is not None:
@@ -964,6 +968,16 @@ class _OnConflictSpec:
                 raise ValueError(
                     "DO_UPDATE and DO_UPDATE_FROM_EXCLUDED are mutually exclusive"
                 )
+        if self.update_where is not None:
+            # The builder only sets update_where after a DO_UPDATE action, so
+            # this guards direct spec construction; the renderable check is
+            # what InsertBuilder.WHERE relies on, since the executor calls
+            # render_sql() on the predicate directly.
+            if self.action != "update":
+                raise ValueError(
+                    "ON CONFLICT WHERE requires DO_UPDATE / DO_UPDATE_FROM_EXCLUDED"
+                )
+            _require_renderable(self.update_where, "DO UPDATE WHERE", ordinal=False)
 
 
 class InsertBuilder(_Builder):
@@ -1002,16 +1016,39 @@ class InsertBuilder(_Builder):
         # _obj/_kwargs alone cannot tell those two apart.
         self._values_set = False
 
-    # Overrides _Builder.WHERE to reject the call.  Without this, WHERE
-    # would be accepted into _predicates and silently dropped at render time,
-    # because INSERT has no WHERE clause.  Row filtering on the source goes
-    # through INSERT … SELECT … WHERE.
-    def WHERE(self, predicate: SQLRenderable | _All) -> NoReturn:
-        raise TypeError(
-            "INSERT has no WHERE clause; to insert only selected rows, "
-            "build the source with SELECT(...).WHERE(...) and pass it to "
-            ".SELECT(src)"
-        )
+    # Overrides _Builder.WHERE.  INSERT itself has no WHERE clause, so the
+    # inherited behaviour (append to _predicates, which the INSERT renderer
+    # never reads) would silently drop the predicate (#91).  The one WHERE
+    # PG accepts in an INSERT is the DO UPDATE condition, so WHERE is
+    # accepted only once a DO_UPDATE action is set and is stored on the
+    # ON CONFLICT spec, never in _predicates (#115).  Row filtering on the
+    # source goes through INSERT … SELECT … WHERE.
+    def WHERE(self, predicate: SQLRenderable | _All) -> InsertBuilder:
+        """After DO_UPDATE / DO_UPDATE_FROM_EXCLUDED, set the
+        ``ON CONFLICT … DO UPDATE SET … WHERE <predicate>`` condition: the
+        conflicting row is updated only where it holds, and skipped
+        otherwise (the awaited INSERT then yields None, as for DO NOTHING).
+        Reference the proposed row with cygnet.lit("EXCLUDED.col").
+        Anywhere else on an INSERT, raises TypeError."""
+        spec = self._on_conflict
+        if spec is None or spec.action != "update":
+            raise TypeError(
+                "INSERT has no WHERE clause; to insert only selected rows, "
+                "build the source with SELECT(...).WHERE(...) and pass it to "
+                ".SELECT(src)"
+            )
+        # Single-shot rather than ANDed like other builders' WHERE: the
+        # condition is one field on the spec, and a second call silently
+        # replacing the first is the clobber S35 rejects for the action.
+        if spec.update_where is not None:
+            raise ValueError(
+                "ON CONFLICT DO UPDATE WHERE already set; combine conditions "
+                "with & in a single WHERE(...)"
+            )
+        # The renderable check runs in the spec's __post_init__ via replace(),
+        # which also rejects cygnet.all (it has no render_sql).
+        self._on_conflict = replace(spec, update_where=predicate)  # type: ignore[arg-type]
+        return self
 
     def INTO(self, table: TableProxy[Any]) -> InsertBuilder:
         """Set the INSERT target table.

@@ -396,13 +396,28 @@ await (
     .ON_CONFLICT(AccountTable.email)
     .DO_UPDATE_FROM_EXCLUDED(AccountTable.name, AccountTable.email)
 )
+
+# DO UPDATE … WHERE: update the conflicting row only where the condition
+# holds; otherwise the row is left alone.  EXCLUDED (the row the INSERT
+# proposed) is referenced with cygnet.lit.
+await (
+    cygnet.INSERT(db).INTO(CounterTable).VALUES(Counter(id="hits", n=7))
+    .ON_CONFLICT(CounterTable.id)
+    .DO_UPDATE_FROM_EXCLUDED(CounterTable.n)
+    .WHERE(CounterTable.n < cygnet.lit("EXCLUDED.n"))
+)
 ```
 
-When `DO NOTHING` skips a row, `INSERT … RETURNING` returns no rows
-and the awaited builder yields `None`.  This is the *only* case where
-an empty `RETURNING` is treated as a normal outcome — without
-`ON_CONFLICT`, an empty `RETURNING` still raises (the same
-silent-failure guard as before).
+`WHERE` on an INSERT is accepted only right after `DO_UPDATE` /
+`DO_UPDATE_FROM_EXCLUDED`, and only once (combine conditions with `&`);
+anywhere else it raises `TypeError`, since INSERT itself has no WHERE
+clause.  Its parameters are numbered after the `SET` values.
+
+When `DO NOTHING` skips a row, or a `DO UPDATE … WHERE` condition is
+false, `INSERT … RETURNING` returns no rows and the awaited builder
+yields `None`.  These are the *only* cases where an empty `RETURNING`
+is treated as a normal outcome — without `ON_CONFLICT`, an empty
+`RETURNING` still raises (the same silent-failure guard as before).
 
 A conflict target needs an action: `ON_CONFLICT(...)` or
 `ON_CONFLICT_CONSTRAINT(...)` without `DO_NOTHING` / `DO_UPDATE` /
