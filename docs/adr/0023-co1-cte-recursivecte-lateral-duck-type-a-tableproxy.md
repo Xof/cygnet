@@ -26,3 +26,7 @@ The surface and rules around this duck-typing grew during the 2026-12 bug grind 
 - **`recursive_cte(..., union=True)`** joins anchor and step with UNION instead of the default UNION ALL, which terminates a traversal over cyclic data.
 
 CTE and Lateral names themselves are still emitted unquoted (ADR 0039). The TableSourceProtocol note above is resolved; see the ADR 0033 addendum.
+
+## Addendum (2026-12-12)
+
+Correction to the join rules above: `RIGHT_JOIN` and `FULL_JOIN` refuse a `Lateral` (TypeError), so the earlier statement that they take all three sources was wrong. A CTE and a RecursiveCTE are still accepted there. PG allows a LATERAL reference only under an INNER or LEFT join ("The combining JOIN type must be INNER or LEFT for a LATERAL reference"). PG accepts an uncorrelated LATERAL under RIGHT or FULL, so this refusal is stricter than PG: Cygnet cannot tell correlated from uncorrelated, so it refuses every Lateral there. Use `LEFT_JOIN_LATERAL` instead.

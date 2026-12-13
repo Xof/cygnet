@@ -155,6 +155,36 @@ class TestLateralValidation:
             )
 
 
+class TestLateralOuterJoinRejected:
+    """PG rejects a correlated LATERAL reference from the nullable side of a
+    RIGHT or FULL join, and Cygnet cannot tell correlated from uncorrelated
+    here, so any Lateral is refused.  A CTE is still accepted."""
+
+    @pytest.mark.parametrize("method", ["RIGHT_JOIN", "FULL_JOIN"])
+    async def test_outer_join_rejects_lateral(self, method):
+        db = FakeDB()
+        lat = cygnet.lateral(
+            "recent",
+            cygnet.SELECT(db, LogTable.message).FROM(LogTable),
+            columns=["message"],
+        )
+        with pytest.raises(TypeError, match="does not accept a Lateral"):
+            getattr(cygnet.SELECT(db).FROM(AccountTable), method)(
+                lat, ON=cygnet.lit(True)
+            )
+
+    @pytest.mark.parametrize("method", ["RIGHT_JOIN", "FULL_JOIN"])
+    async def test_outer_join_accepts_cte(self, method):
+        db = FakeDB(rows=[])
+        c = cygnet.cte("c", cygnet.SELECT(db, LogTable.account_id).FROM(LogTable))
+        sql, _ = (
+            getattr(cygnet.SELECT(db, AccountTable.name).FROM(AccountTable), method)(
+                c, ON=AccountTable.id == c.account_id
+            )
+        ).sql()
+        assert f"{method.split('_')[0]} JOIN c ON" in sql
+
+
 class TestLateralWithExistingFeatures:
     async def test_lateral_alongside_regular_join(self):
         """A SELECT can mix regular JOINs and LATERAL JOINs in any order.
