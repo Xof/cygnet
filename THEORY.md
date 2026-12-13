@@ -454,6 +454,13 @@ The honest section — sharp edges, intentional-looking-bugs, and real debt.
   to drain while this one keeps issuing statements needs a larger timeout or `None`;
   and statements sent through psycopg directly, bypassing the adapter, get none of
   this.
+  The wait is keyed to the connection, not the wrapper: psycopg's lock belongs to the
+  connection, so a second `PsycopgDB` over it, which used to see no stream and block on
+  the lock forever, now waits and times out like the first (#126). The same lock is why
+  `PsycopgDB.aclose_streams()` exists: psycopg's connection `async with` commits or rolls
+  back on exit under the lock, so a stream still held there hung the exit, and no wait
+  inside the adapter could help because that commit never goes through it. The registry
+  holds streams weakly so a bare-`break` stream stays finalizable (ADR 0040 addendum).
 - **The asyncpg adapter is a deliberate first cut.** It implements only the two
   required protocol methods. No `stream`, so `AsyncpgDB` can't back
   `SelectBuilder.stream()`. No `column_defaults`, which has a concrete consequence: a

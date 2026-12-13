@@ -339,10 +339,11 @@ class PsycopgDB:
         usable.  Rolling back only on an aborted transaction keeps whatever
         did succeed: a streamed statement that completed before the early
         exit (a data-modifying one, say) keeps its effect, and a statement
-        issued on the connection without going through this adapter, which
+        issued on the connection without going through a PsycopgDB, which
         does not wait for open streams, may already have run inside the
         savepoint.  (After a bare ``break`` this cleanup runs from the GC
-        finalizer, but the caller's next statement on this adapter waits for
+        finalizer, but the caller's next statement through any PsycopgDB on
+        the connection waits for
         it, so it runs first; see _wait_for_open_streams.)  A SQL error
         raised by the stream itself leaves the transaction aborted, as the
         same error from execute() would.
